@@ -1,0 +1,17 @@
+# CLAUDE.md
+
+Language: README.md, PRIVACY.md and every message the user sees (console screen, `bpp-ctl` output) are
+Polish; code comments, commit messages and this file are English.
+
+The stack in `appliance/opt/bpp` is derived from `iplweb/bpp-wsl` (`distro/rootfs/opt/bpp`). Differences:
+ports 443/8443/80 instead of 8443 only, CSRF origins for both ports (`lib/hosts.sh`), the CA certificate
+served on port 80, `bpp-ctl demo`, and `bin/bpp-boot` (run by `bpp.service`) instead of the Windows tray
+app. When fixing something in the shared parts (`bpp-ctl`, `lib/`, `docker-compose.yml`, `nginx/`,
+`dbserver/`), check whether bpp-wsl needs the same fix.
+
+The image must never contain secrets or per-machine identity: `bpp-ctl init` (database password,
+SECRET_KEY, local CA) runs at the first boot of each copy, and `build/provision.sh` empties machine-id and
+deletes SSH host keys. Keep it that way.
+
+`PRIVACY.md` promises no telemetry. Adding any (planned: Plausible events, see the TaskNotes task
+"BPP — wbudować telemetrię w bpp-wsl i bpp-vm") requires updating PRIVACY.md and README in the same change.

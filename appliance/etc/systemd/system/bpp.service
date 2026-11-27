@@ -1,0 +1,17 @@
+[Unit]
+Description=BPP - Bibliografia Publikacji Pracowników
+Documentation=https://github.com/iplweb/bpp-vm
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/bpp/bin/bpp-boot
+ExecStop=/opt/bpp/bin/bpp-ctl stop
+# the first boot creates the database and runs all migrations - on a slow disk it takes a while
+TimeoutStartSec=3h
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=multi-user.target

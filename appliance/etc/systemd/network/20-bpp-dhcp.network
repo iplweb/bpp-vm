@@ -1,0 +1,9 @@
+# Any wired interface, whatever the hypervisor names it (enp0s3 in VirtualBox, ens33 in VMware, eth0 in Hyper-V...).
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+UseDomains=yes

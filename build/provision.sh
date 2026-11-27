@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Runs INSIDE the build VM (Debian 13 generic cloud image), started by cloud-init from the CIDATA disc
+# (see build-image.sh). Turns the stock image into the BPP appliance:
+#   Docker CE, the BPP stack in /opt/bpp with its images pulled, bpp.service, systemd-networkd DHCP on any
+#   wired NIC, user bpp, guest tools for the common hypervisors; then removes cloud-init and everything
+#   machine-specific (machine-id, SSH host keys, logs) so every imported copy starts as a new machine.
+# Secrets (database password, SECRET_KEY, CA) are NOT made here: bpp-boot makes them at the first boot of
+# each copy. The last line on the serial console is BPP-PROVISION-OK or BPP-PROVISION-FAILED.
+set -Eeuo pipefail
+trap 'echo "BPP-PROVISION-FAILED (line $LINENO)"' ERR
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export DEBIAN_FRONTEND=noninteractive TERM=dumb
+# plain line-by-line output for the serial log (no progress bars)
+echo 'APT::Color "0"; Dpkg::Progress-Fancy "0"; quiet "1";' >/etc/apt/apt.conf.d/99bpp-build
+step() { printf '\n=== %s ===\n' "$*"; }
+
+step "Pakiety systemowe"
+apt-get update
+apt-get -y -o Dpkg::Options::=--force-confold full-upgrade
+apt-get install -y --no-install-recommends \
+  ca-certificates curl jq openssl util-linux iproute2 sudo less nano \
+  cloud-guest-utils e2fsprogs systemd-resolved console-setup \
+  open-vm-tools qemu-guest-agent hyperv-daemons
+
+step "Docker CE"
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" \
+  >/etc/apt/sources.list.d/docker.list
+apt-get update
+apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin
+# container logs rotated, so a test machine left running for months does not fill its disk
+mkdir -p /etc/docker
+cat >/etc/docker/daemon.json <<'JSON'
+{ "log-driver": "local", "log-opts": { "max-size": "20m", "max-file": "3" } }
+JSON
+systemctl enable docker
+systemctl restart docker
+
+step "Stos BPP"
+cp -a "$SRC/appliance/." /
+chown -R root:root /opt/bpp /etc/systemd/system/bpp.service /etc/systemd/network /etc/sudoers.d/bpp
+chmod 0755 /opt/bpp/bin/*
+chmod a+r /opt/bpp/lib/*.sh
+chmod 0440 /etc/sudoers.d/bpp
+install -m 0644 "$SRC/image-tag" /opt/bpp/image-tag
+install -m 0644 "$SRC/version" /opt/bpp/version
+ln -sfn /opt/bpp/bin/bpp-ctl /usr/local/bin/bpp-ctl
+systemctl enable bpp.service
+
+step "Obrazy BPP"
+tag="$(tr -d '[:space:]' </opt/bpp/image-tag)"
+mapfile -t images < <(sed -nE 's/^[[:space:]]*image:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' /opt/bpp/docker-compose.yml |
+  sed -E "s/\\$\\{BPP_IMAGE_TAG[^}]*\\}/$tag/" | awk '!seen[$0]++')
+for image in "${images[@]}"; do
+  echo "docker pull $image"
+  docker pull --quiet --platform linux/amd64 "$image"
+done
+docker image ls
+systemctl stop docker docker.socket
+
+step "Użytkownik bpp"
+id bpp >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --groups sudo,adm bpp
+echo 'bpp:bpp' | chpasswd
+chage -d 0 bpp # the password has to be changed at the first login
+passwd -l root
+# the cloud image's default user, if cloud-init made one
+if id debian >/dev/null 2>&1; then userdel -r debian; fi
+
+step "Sieć: systemd-networkd + resolved, DHCP na każdym interfejsie przewodowym"
+rm -f /etc/netplan/*.yaml /etc/systemd/network/10-netplan-* /etc/systemd/network/*cloud-init* \
+  /etc/network/interfaces.d/50-cloud-init*
+systemctl enable systemd-networkd systemd-resolved
+hostnamectl set-hostname bpp 2>/dev/null || echo bpp >/etc/hostname
+sed -i -E '/^127\.0\.1\.1[[:space:]]/d' /etc/hosts
+echo '127.0.1.1 bpp' >>/etc/hosts
+
+step "SSH wyłączony (włączenie: sudo systemctl enable --now ssh)"
+if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
+  systemctl disable ssh.service ssh.socket 2>/dev/null || true # ssh.socket does not exist on every release
+fi
+
+step "GRUB i konsola"
+if [ -f /etc/default/grub ]; then
+  sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' /etc/default/grub
+  # tty0 last = the primary console: boot messages on the hypervisor's screen, still a copy on ttyS0
+  # quiet + loglevel=3: container network messages (veth, bridge) must not scroll the status screen away
+  sed -i -E 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,115200 console=tty0 quiet loglevel=3"/' /etc/default/grub
+  update-grub
+fi
+# Latin-2 console font: Polish letters on the status screen
+sed -i -E 's/^CODESET=.*/CODESET="Lat2"/; s/^FONTFACE=.*/FONTFACE="Terminus"/; s/^FONTSIZE=.*/FONTSIZE="8x16"/' \
+  /etc/default/console-setup
+echo 'kernel.printk = 3 4 1 3' >/etc/sysctl.d/20-bpp-quiet-console.conf
+# tty1 shows only the current status: clear the screen before each login prompt (Debian's default keeps it)
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+cat >/etc/systemd/system/getty@tty1.service.d/bpp-clear.conf <<'GETTY'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty -o '-- \\u' - ${TERM}
+TTYVTDisallocate=yes
+GETTY
+rm -f /etc/motd
+cat >/etc/motd <<'MOTD'
+
+  BPP - maszyna wirtualna do TESTÓW. Polecenia (jako root lub przez sudo):
+    sudo bpp-ctl compose ps          stan usług
+    sudo bpp-ctl compose logs -f appserver
+    sudo bpp-ctl demo lem            dane demo (realistyczny | lem | wiedzmin)
+    sudo bpp-ctl diag | less         raport diagnostyczny
+    sudo systemctl restart bpp       ponowne uruchomienie BPP
+
+MOTD
+
+step "Usunięcie cloud-init i sprzątanie"
+mapfile -t gone < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' cloud-init netplan.io ifupdown 2>/dev/null |
+  awk '$1 == "installed" { print $2 }')
+[ "${#gone[@]}" -eq 0 ] || apt-get purge -y "${gone[@]}"
+apt-get autoremove -y --purge
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/lib/cloud /etc/cloud /etc/apt/apt.conf.d/99bpp-build
+rm -f /etc/ssh/ssh_host_*
+: >/etc/machine-id
+rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed
+rm -f /etc/issue.d/50-bpp.issue
+journalctl --rotate
+journalctl --vacuum-time=1s
+find /var/log -type f \( -name '*.log' -o -name '*.gz' -o -name '*.[0-9]' \) -delete
+rm -rf /tmp/* /var/tmp/* /root/.bash_history
+
+step "Zwolnienie pustego miejsca na dysku"
+sync
+fstrim -av
+
+echo "BPP-PROVISION-OK"

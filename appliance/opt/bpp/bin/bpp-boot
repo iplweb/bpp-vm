@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# bpp-boot - started by bpp.service at every boot of the virtual machine.
+#  - first boot: per-machine setup (SSH host keys, swap file, root partition grown to the disk size),
+#    then `bpp-ctl init` - fresh database password, SECRET_KEY and local CA for THIS machine,
+#  - later boots: `bpp-ctl start`.
+# The host list given to bpp-ctl is localhost plus every IPv4 address of the machine, so the certificate
+# and Django's allowed hosts match the address the console shows. The progress of bpp-ctl (JSON lines)
+# is shown on the console login screen (/etc/issue.d/50-bpp.issue) and goes to the journal.
+set -Eeuo pipefail
+
+BPP_HOME="${BPP_HOME:-/opt/bpp}"
+ISSUE=/etc/issue.d/50-bpp.issue
+CTL="$BPP_HOME/bin/bpp-ctl"
+
+log() { echo "bpp-boot: $*" >&2; }
+
+# The machine's address shown on the console. Not agetty's \4: that takes the first interface that is up,
+# which may as well be a docker bridge.
+ADDR=""
+
+# issue <state line> - rewrites the BPP part of the console login screen and makes agetty redraw it.
+issue() {
+  local tmp url ca
+  if [ -n "$ADDR" ]; then
+    url="https://$ADDR/"
+    ca="http://$ADDR/bpp-ca.crt"
+  else
+    url="(brak adresu IP - sprawdź ustawienia sieci maszyny)"
+    ca="sudo bpp-ctl ca-cert"
+  fi
+  mkdir -p "${ISSUE%/*}"
+  tmp="$(mktemp "$ISSUE.XXXXXX")"
+  cat >"$tmp" <<ISSUE_EOF
+
+  BPP - Bibliografia Publikacji Pracowników (maszyna wirtualna do TESTÓW)
+
+  Stan:    $1
+  Adres:   $url
+           (sieć NAT w VirtualBox z przekierowaniem portu: https://localhost:8443/)
+  Certyfikat lokalnego CA: $ca
+
+  Logowanie do konsoli: użytkownik bpp, hasło bpp (system każe je zmienić).
+  Więcej: https://github.com/iplweb/bpp-vm
+
+ISSUE_EOF
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$ISSUE"
+  agetty --reload 2>/dev/null || true # no agetty running yet - it reads the file when it starts
+}
+
+# host_list - "localhost,<IPv4>,..." from the global IPv4 addresses of the machine (docker bridges excluded).
+host_list() {
+  local ips
+  ips="$(ip -4 -o addr show scope global 2>/dev/null |
+    awk '$2 !~ /^(docker|br-|veth)/ { split($4, a, "/"); print a[1] }' | sort -u | paste -sd, -)"
+  echo "localhost${ips:+,$ips}"
+}
+
+# wait_for_address - DHCP can take a moment after network-online; up to 30 s for the first IPv4 address.
+wait_for_address() {
+  local i
+  for i in $(seq 1 30); do
+    [ "$(host_list)" != localhost ] && return 0
+    sleep 1
+  done
+  log "Brak adresu IPv4 po 30 s - BPP będzie dostępne tylko jako localhost."
+}
+
+first_boot_system() {
+  # SSH host keys are removed from the image, each machine gets its own (sshd itself is disabled by default).
+  ssh-keygen -A >&2
+  if [ ! -e /swapfile ]; then
+    log "Tworzenie pliku wymiany 2 GB"
+    fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >&2 &&
+      { grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab; } &&
+      swapon /swapfile || log "Nie udało się utworzyć pliku wymiany - BPP działa bez niego."
+  fi
+}
+
+# grow_root - the disk may have been enlarged in the hypervisor: grow the root partition and filesystem.
+# Cheap no-op when there is nothing to grow, so it runs at every boot.
+grow_root() {
+  local src disk part
+  src="$(findmnt -no SOURCE /)"
+  disk="/dev/$(lsblk -no PKNAME "$src")"
+  part="$(cat "/sys/class/block/${src##*/}/partition")"
+  if growpart "$disk" "$part" >/dev/null 2>&1; then
+    log "Powiększono partycję $src"
+    resize2fs "$src" >&2 || log "resize2fs $src nie powiodło się"
+  fi
+}
+
+# run_ctl <args...> - runs bpp-ctl, shows each progress message on the console; returns bpp-ctl's exit code.
+run_ctl() {
+  local line msg rc
+  set +e
+  "$CTL" "$@" | while IFS= read -r line; do
+    echo "$line"
+    msg="$(jq -r '.message // empty' <<<"$line" 2>/dev/null)"
+    [ -z "$msg" ] || issue "$msg"
+  done
+  rc="${PIPESTATUS[0]}"
+  set -e
+  return "$rc"
+}
+
+main() {
+  local hosts rc=0
+  issue "uruchamianie systemu..."
+  grow_root || log "Nie udało się sprawdzić rozmiaru partycji głównej"
+  wait_for_address
+  hosts="$(host_list)"
+  log "Hosty: $hosts"
+  ADDR="$(cut -d, -f2 <<<"$hosts,")"
+  if [ ! -f "$BPP_HOME/state/.env" ]; then
+    issue "pierwszy start - przygotowanie maszyny"
+    first_boot_system
+    run_ctl init --hosts "$hosts" || rc=$?
+  else
+    run_ctl start --hosts "$hosts" || rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    issue "BPP działa"
+  else
+    issue "BŁĄD uruchamiania BPP - zaloguj się i wpisz: sudo bpp-ctl diag | less"
+  fi
+  return "$rc"
+}
+
+main "$@"

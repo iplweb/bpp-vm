@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- BPP appliance descriptor, filled in by build/make-ova.sh -->
+<Envelope ovf:version="1.0" xml:lang="en-US"
+    xmlns="http://schemas.dmtf.org/ovf/envelope/1"
+    xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1"
+    xmlns:rasd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData"
+    xmlns:vssd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_VirtualSystemSettingData"
+    xmlns:vmw="http://www.vmware.com/schema/ovf"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <References>
+    <File ovf:id="file1" ovf:href="@DISK_FILE@" ovf:size="@DISK_FILE_SIZE@"/>
+  </References>
+  <DiskSection>
+    <Info>Virtual disks</Info>
+    <Disk ovf:diskId="vmdisk1" ovf:fileRef="file1" ovf:capacity="@DISK_CAPACITY@" ovf:capacityAllocationUnits="byte"
+          ovf:format="http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"/>
+  </DiskSection>
+  <NetworkSection>
+    <Info>Logical networks</Info>
+    <Network ovf:name="Bridged">
+      <Description>Bridged network - the machine gets an address in the local network</Description>
+    </Network>
+  </NetworkSection>
+  <VirtualSystem ovf:id="BPP">
+    <Info>BPP - Bibliografia Publikacji Pracowników (test appliance)</Info>
+    <Name>BPP</Name>
+    <ProductSection>
+      <Info>Product information</Info>
+      <Product>BPP - Bibliografia Publikacji Pracowników (maszyna wirtualna do testów)</Product>
+      <Vendor>IPLweb</Vendor>
+      <Version>@VERSION@</Version>
+      <FullVersion>@VERSION@ (obrazy BPP @IMAGE_TAG@)</FullVersion>
+      <ProductUrl>https://bpp.iplweb.pl/</ProductUrl>
+      <VendorUrl>https://github.com/iplweb/bpp-vm</VendorUrl>
+    </ProductSection>
+    <AnnotationSection>
+      <Info>Description</Info>
+      <Annotation>BPP @VERSION@ (obrazy @IMAGE_TAG@) - instalacja do TESTÓW, nie do pracy produkcyjnej. Po uruchomieniu adres BPP widać na ekranie konsoli maszyny. Konsola: użytkownik bpp, hasło bpp (do zmiany przy pierwszym logowaniu). https://github.com/iplweb/bpp-vm</Annotation>
+    </AnnotationSection>
+    <OperatingSystemSection ovf:id="96" vmw:osType="debian12_64Guest">
+      <Info>Guest operating system</Info>
+      <Description>Debian 13 (64-bit)</Description>
+    </OperatingSystemSection>
+    <VirtualHardwareSection>
+      <Info>Virtual hardware</Info>
+      <System>
+        <vssd:ElementName>Virtual Hardware Family</vssd:ElementName>
+        <vssd:InstanceID>0</vssd:InstanceID>
+        <vssd:VirtualSystemIdentifier>BPP</vssd:VirtualSystemIdentifier>
+        <vssd:VirtualSystemType>vmx-14</vssd:VirtualSystemType>
+      </System>
+      <Item>
+        <rasd:AllocationUnits>hertz * 10^6</rasd:AllocationUnits>
+        <rasd:Caption>@CPUS@ virtual CPU</rasd:Caption>
+        <rasd:Description>Number of virtual CPUs</rasd:Description>
+        <rasd:ElementName>@CPUS@ virtual CPU</rasd:ElementName>
+        <rasd:InstanceID>1</rasd:InstanceID>
+        <rasd:ResourceType>3</rasd:ResourceType>
+        <rasd:VirtualQuantity>@CPUS@</rasd:VirtualQuantity>
+      </Item>
+      <Item>
+        <rasd:AllocationUnits>byte * 2^20</rasd:AllocationUnits>
+        <rasd:Caption>@MEMORY_MB@ MB of memory</rasd:Caption>
+        <rasd:Description>Memory size</rasd:Description>
+        <rasd:ElementName>@MEMORY_MB@ MB of memory</rasd:ElementName>
+        <rasd:InstanceID>2</rasd:InstanceID>
+        <rasd:ResourceType>4</rasd:ResourceType>
+        <rasd:VirtualQuantity>@MEMORY_MB@</rasd:VirtualQuantity>
+      </Item>
+      <Item>
+        <rasd:Caption>SCSI controller</rasd:Caption>
+        <rasd:Description>SCSI controller</rasd:Description>
+        <rasd:ElementName>SCSI controller 0</rasd:ElementName>
+        <rasd:InstanceID>3</rasd:InstanceID>
+        <rasd:ResourceSubType>lsilogic</rasd:ResourceSubType>
+        <rasd:ResourceType>6</rasd:ResourceType>
+      </Item>
+      <Item>
+        <rasd:AddressOnParent>0</rasd:AddressOnParent>
+        <rasd:Caption>disk1</rasd:Caption>
+        <rasd:Description>Disk image</rasd:Description>
+        <rasd:ElementName>Hard disk 1</rasd:ElementName>
+        <rasd:HostResource>ovf:/disk/vmdisk1</rasd:HostResource>
+        <rasd:InstanceID>4</rasd:InstanceID>
+        <rasd:Parent>3</rasd:Parent>
+        <rasd:ResourceType>17</rasd:ResourceType>
+      </Item>
+      <Item>
+        <rasd:AutomaticAllocation>true</rasd:AutomaticAllocation>
+        <rasd:Caption>Ethernet adapter on 'Bridged'</rasd:Caption>
+        <rasd:Connection>Bridged</rasd:Connection>
+        <rasd:ElementName>Network adapter 1</rasd:ElementName>
+        <rasd:InstanceID>5</rasd:InstanceID>
+        <rasd:ResourceSubType>E1000</rasd:ResourceSubType>
+        <rasd:ResourceType>10</rasd:ResourceType>
+      </Item>
+    </VirtualHardwareSection>
+  </VirtualSystem>
+</Envelope>
