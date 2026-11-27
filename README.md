@@ -32,8 +32,9 @@ Pliki są w [Releases](https://github.com/iplweb/bpp-vm/releases):
 | Plik | Dla |
 |---|---|
 | `bpp-vm-<wersja>.ova` | **VirtualBox**, **VMware** Workstation/Player/ESXi, **Proxmox** (import OVA) |
+| `bpp-vm-<wersja>-hyperv.zip` | **Hyper-V** (Windows 10/11 Pro, Windows Server) — dysk `.vhdx` |
 
-Kolejne formaty (Hyper-V `.vhdx`, `.qcow2` dla KVM/Proxmox/UTM) — wkrótce.
+Kolejny format (`.qcow2` dla KVM/libvirt/UTM) — wkrótce.
 
 ## Wymagania
 
@@ -78,6 +79,28 @@ tylko na tym komputerze.
 - **VMware ESXi / vSphere:** *Deploy OVF Template*.
 - **Proxmox VE:** wgraj `.ova` do magazynu z typem zawartości *Import*,
   potem *Import* w interfejsie (albo `qm importovf`).
+
+## Hyper-V
+
+Rozpakuj `bpp-vm-<wersja>-hyperv.zip` (np. do `C:\Hyper-V\BPP\`) i utwórz
+maszynę wokół dysku — w PowerShellu jako administrator:
+
+```powershell
+$vhdx = "C:\Hyper-V\BPP\bpp-vm-<wersja>.vhdx"
+New-VM -Name BPP -Generation 2 -MemoryStartupBytes 4GB -VHDPath $vhdx -SwitchName "Default Switch"
+Set-VMProcessor BPP -Count 2
+Set-VMMemory BPP -DynamicMemoryEnabled $false
+Set-VMFirmware BPP -SecureBootTemplate MicrosoftUEFICertificateAuthority
+Start-VM BPP
+```
+
+Albo w Menedżerze funkcji Hyper-V: **Nowa → Maszyna wirtualna**, generacja 2,
+4096 MB pamięci, sieć *Default Switch*, **Użyj istniejącego wirtualnego dysku
+twardego**; potem w **Ustawienia → Zabezpieczenia** szablon *Microsoft UEFI
+Certificate Authority* (z domyślnym szablonem *Microsoft Windows* Linux się
+nie uruchomi). Adres BPP pokaże konsola maszyny. *Default Switch* daje adres
+widoczny z tego komputera; żeby BPP widziały inne komputery w sieci, podłącz
+maszynę do przełącznika zewnętrznego.
 
 ## Dane demo
 
@@ -128,12 +151,14 @@ Linux x64 z KVM (`/dev/kvm`), `qemu-system-x86_64`, `qemu-img`,
 ```bash
 build/build-image.sh 202611.1409 0.1.0   # -> dist/bpp-vm-0.1.0.qcow2 (obraz główny)
 build/make-ova.sh 0.1.0                  # -> dist/bpp-vm-0.1.0.ova
+build/make-vhdx.sh 0.1.0                 # -> dist/bpp-vm-0.1.0-hyperv.zip
 ```
 
 `build-image.sh` uruchamia obraz Debiana raz w QEMU bez ekranu: cloud-init
 znajduje płytę CIDATA z plikami `appliance/` i `build/provision.sh`, który
 instaluje Dockera, pobiera obrazy BPP, sprząta wszystko, co specyficzne dla
-maszyny, i wyłącza VM. Log konsoli szeregowej: `dist/work/serial.log`.
+maszyny, i wyłącza VM. Logi: `dist/work/provision.log` (provisioning)
+i `dist/work/console.log` (konsola systemu).
 Pozostałe formaty powstają z obrazu głównego przez `qemu-img convert`.
 
 Tag obrazów BPP (`RRRRMM.NNNN`, nie `latest`):
