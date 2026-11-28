@@ -192,6 +192,21 @@ każe je zmienić):
 sudo bpp-ctl demo lem          # realistyczny | lem | wiedzmin
 ```
 
+## Dołączone oprogramowanie i licencje
+
+Maszyna zawiera oprogramowanie wielu autorów (Debian, Docker, PostgreSQL,
+Redis, nginx, Python i biblioteki, BPP, VirtualBox Guest Additions), każde na
+własnej licencji. Pełny spis z tekstami licencji powstaje przy budowie obrazu
+(`/opt/bpp/bin/bpp-licencje`) i jest:
+
+- w przeglądarce: **`http://<adres>/licencje/`** (też po https) — link jest
+  na ekranie konsoli i w stopce każdej strony BPP w tej maszynie,
+- w maszynie: `/opt/bpp/share/licencje/` (`LICENCJE.txt` do czytania
+  w konsoli: `less /opt/bpp/share/licencje/LICENCJE.txt`).
+
+Stopkę z linkiem dokłada nginx tej maszyny — samo BPP nie jest zmienione,
+inne instalacje BPP jej nie mają.
+
 ## Obsługa
 
 | Polecenie | Co robi |

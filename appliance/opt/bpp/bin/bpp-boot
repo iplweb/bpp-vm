@@ -42,7 +42,7 @@ LOGO="$BPP_HOME/share/logo.ansi"
 # up. It must fit the 80x25 console with the login prompt: 21 rows plus the prompt, one more for a hint or a
 # wrapped progress message.
 issue() {
-  local kind="$1" msg="${2//\\//}" hint="${3:-}" tmp url ca color version tag prefix part share pw host
+  local kind="$1" msg="${2//\\//}" hint="${3:-}" tmp url ca color version tag prefix part share pw host lic
   share=""
   case "$kind" in
     ok) color="$E[92m" ;;    # bright green
@@ -91,7 +91,9 @@ issue() {
     fi
     echo
     echo "  Logowanie do konsoli: użytkownik ${URL}bpp$RST, hasło ${URL}bpp$RST (system każe je zmienić)."
-    echo "  Więcej: https://github.com/iplweb/bpp-vm"
+    # 79 columns with the longest host (a full IPv4 address)
+    if [ -n "$host" ]; then lic="${LINK}http://$host/licencje/$RST"; else lic="${LINK}/opt/bpp/share/licencje/$RST"; fi
+    echo "  Więcej: github.com/iplweb/bpp-vm   Licencje: $lic"
     echo
   } >"$tmp"
   chmod 0644 "$tmp"

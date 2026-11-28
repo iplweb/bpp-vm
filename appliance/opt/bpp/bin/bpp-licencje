@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Builds the "included software and licences" pages of the appliance: bpp-licencje [<output dir>]
+
+Run by build/provision.sh after the container images are pulled (and again by hand if they change).
+Collects, for everything the image ships:
+  - the Debian packages of the VM itself (/var/lib/dpkg/status + /usr/share/doc/<pkg>/copyright),
+  - extra components installed outside dpkg (VirtualBox Guest Additions, the bpp-vm scripts),
+  - every container image: its Debian packages and their copyright files, BPP's own LICENSE and
+    THIRD_PARTY_LICENSES.txt (/app) or, when an image has no such file, the licence files of the Python
+    distributions in /app/.venv.
+Output (default /opt/bpp/share/licencje): index.html (served by nginx at /licencje/), LICENCJE.txt (the same
+as plain text, for the console) and pliki/<sha256>.txt - every licence text once, deduplicated.
+"""
+
+import email.parser
+import email.policy
+import hashlib
+import html
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from datetime import date
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "/opt/bpp/share/licencje"
+BPP_HOME = "/opt/bpp"
+GA_DOC = "/usr/share/doc/virtualbox-guest-additions"
+MAX_TEXT = 4 * 1024 * 1024  # a single licence file larger than this is not a licence
+
+
+class Store:
+    """Licence texts saved once under pliki/<sha256>.txt."""
+
+    def __init__(self, out):
+        self.dir = os.path.join(out, "pliki")
+        os.makedirs(self.dir, exist_ok=True)
+        self.saved = set()
+
+    def add(self, data):
+        if isinstance(data, str):
+            data = data.encode()
+        digest = hashlib.sha256(data).hexdigest()[:20]
+        if digest not in self.saved:
+            with open(os.path.join(self.dir, digest + ".txt"), "wb") as f:
+                f.write(data)
+            self.saved.add(digest)
+        return "pliki/%s.txt" % digest
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def parse_dpkg_status(text):
+    """Installed packages: list of dicts with Package, Version, Homepage."""
+    pkgs = []
+    for stanza in text.split("\n\n"):
+        fields = {}
+        for line in stanza.splitlines():
+            m = re.match(r"^([A-Za-z-]+):\s?(.*)$", line)
+            if m:
+                fields[m.group(1)] = m.group(2)
+        if fields.get("Package") and " installed" in fields.get("Status", ""):
+            pkgs.append(fields)
+    return sorted(pkgs, key=lambda p: p["Package"])
+
+
+def dep5_licenses(text):
+    """Short licence names from a machine-readable (DEP-5) copyright file; empty for free-form ones."""
+    if "Format:" not in text.split("\n", 1)[0] and "format/1.0" not in text[:300]:
+        return []
+    names = []
+    for m in re.finditer(r"^License:[ \t]*(\S[^\n]*)$", text, re.M):
+        name = m.group(1).strip()
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def row(name, version, licenses, link, homepage=""):
+    return {"name": name, "version": version, "licenses": licenses, "link": link, "homepage": homepage}
+
+
+def host_packages(store):
+    rows = []
+    for p in parse_dpkg_status(read("/var/lib/dpkg/status")):
+        name = p["Package"]
+        path = "/usr/share/doc/%s/copyright" % name
+        link, lic = "", []
+        if os.path.isfile(path):
+            text = read(path)
+            link, lic = store.add(text), dep5_licenses(text)
+        rows.append(row(name, p.get("Version", ""), lic, link, p.get("Homepage", "")))
+    return rows
+
+
+def extras(store):
+    rows = []
+    if os.path.isfile(GA_DOC + "/LICENSE"):
+        version = read(GA_DOC + "/VERSION").strip() if os.path.isfile(GA_DOC + "/VERSION") else ""
+        rows.append(row("VirtualBox Guest Additions (VBoxService, VBoxControl, mount.vboxsf)", version,
+                        ["GPL-3.0-only"], store.add(read(GA_DOC + "/LICENSE")),
+                        "https://www.virtualbox.org/"))
+    if os.path.isfile(BPP_HOME + "/LICENSE"):
+        version = read(BPP_HOME + "/version").strip() if os.path.isfile(BPP_HOME + "/version") else ""
+        rows.append(row("bpp-vm (skrypty i konfiguracja maszyny, /opt/bpp)", version, ["MIT"],
+                        store.add(read(BPP_HOME + "/LICENSE")), "https://github.com/iplweb/bpp-vm"))
+    return rows
+
+
+def docker(*args, **kw):
+    return subprocess.run(["docker", *args], check=True, capture_output=True, **kw).stdout
+
+
+def docker_cp_tar(cid, path):
+    """The tar stream of a path in a container, or None when the path does not exist."""
+    proc = subprocess.run(["docker", "cp", "%s:%s" % (cid, path), "-"], capture_output=True)
+    if proc.returncode != 0:
+        if b"Could not find the file" in proc.stderr or b"No such container:path" in proc.stderr:
+            return None  # the image simply has no such path
+        raise RuntimeError("docker cp %s:%s: %s" % (cid, path, proc.stderr.decode(errors="replace")))
+    return tarfile.open(fileobj=io.BytesIO(proc.stdout))
+
+
+def tar_files(tar):
+    """{member name: bytes} of the regular files in a tar (symlinks resolved inside the archive)."""
+    files, links = {}, {}
+    for m in tar.getmembers():
+        if m.isfile() and m.size <= MAX_TEXT:
+            files[m.name] = tar.extractfile(m).read()
+        elif m.issym():
+            links[m.name] = os.path.normpath(os.path.join(os.path.dirname(m.name), m.linkname))
+    for name, target in links.items():
+        if target in files:
+            files[name] = files[target]
+        else:  # a link to a directory, e.g. doc/libfoo -> libfoo-common
+            prefix = target + "/"
+            for fname in [f for f in files if f.startswith(prefix)]:
+                files[name + "/" + fname[len(prefix):]] = files[fname]
+    return files
+
+
+def image_packages(store, cid):
+    status = docker_cp_tar(cid, "/var/lib/dpkg/status")
+    if status is None:
+        return []
+    text = next(iter(tar_files(status).values())).decode(errors="replace")
+    docs = docker_cp_tar(cid, "/usr/share/doc")
+    copyrights = {}
+    if docs is not None:
+        for name, data in tar_files(docs).items():
+            parts = name.split("/")
+            if len(parts) == 3 and parts[2] == "copyright":
+                copyrights[parts[1]] = data
+    rows = []
+    for p in parse_dpkg_status(text):
+        name = p["Package"]
+        data = copyrights.get(name)
+        link, lic = "", []
+        if data is not None:
+            link, lic = store.add(data), dep5_licenses(data.decode(errors="replace"))
+        rows.append(row(name, p.get("Version", ""), lic, link, p.get("Homepage", "")))
+    return rows
+
+
+LICENSE_FILE = re.compile(r"(^|/)(LICEN[CS]E|COPYING|NOTICE|AUTHORS|COPYRIGHT)[^/]*$", re.I)
+
+
+def venv_packages(store, cid):
+    """Python distributions in /app/.venv: METADATA + their licence files."""
+    # streamed: the venv is hundreds of MB, only METADATA and licence files are kept
+    proc = subprocess.Popen(["docker", "cp", "%s:/app/.venv/lib" % cid, "-"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dists, members = {}, 0
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            members = _venv_members(tar, dists)
+    except tarfile.ReadError:
+        pass  # empty stream: docker cp failed - its exit status and message are checked below
+    err = proc.stderr.read()
+    if proc.wait() != 0:
+        if b"Could not find the file" in err or b"No such container:path" in err:
+            return []  # no Python venv in this image
+        raise RuntimeError("docker cp %s:/app/.venv/lib: %s" % (cid, err.decode(errors="replace")))
+    return _dist_rows(store, dists) if members else []
+
+
+def _venv_members(tar, dists):
+    count = 0
+    for m in tar:
+        if not m.isfile():
+            continue
+        parts = m.name.split("/")
+        idx = next((i for i, p in enumerate(parts) if p.endswith(".dist-info")), None)
+        if idx is None:
+            continue
+        key = "/".join(parts[: idx + 1])
+        rest = "/".join(parts[idx + 1:])
+        if rest == "METADATA" or (LICENSE_FILE.search(rest) and m.size <= MAX_TEXT):
+            dists.setdefault(key, {})[rest] = tar.extractfile(m).read()
+            count += 1
+    return count
+
+
+def _dist_rows(store, dists):
+    rows = []
+    for key, files in dists.items():
+        meta = email.parser.BytesParser(policy=email.policy.default).parsebytes(files.get("METADATA", b""), headersonly=True)
+        name = meta.get("Name") or key.rsplit("/", 1)[-1]
+        lic = meta.get("License-Expression") or ""
+        if not lic:
+            short = (meta.get("License") or "").strip()
+            lic = short if short and "\n" not in short and len(short) < 80 else ""
+        if not lic:
+            classifiers = [c.split("::")[-1].strip() for c in meta.get_all("Classifier") or []
+                           if c.startswith("License ::")]
+            lic = ", ".join(classifiers)
+        texts = [data for rest, data in sorted(files.items()) if rest != "METADATA"]
+        link = store.add(b"\n\n".join(texts)) if texts else ""
+        rows.append(row(name, meta.get("Version", ""), [lic] if lic else [], link,
+                        meta.get("Home-page") or ""))
+    return sorted(rows, key=lambda r: r["name"].lower())
+
+
+def built_from_source(store, image, cid):
+    """Main software an image builds from source instead of installing a Debian package (so dpkg does not
+    list it): the interpreter of the official python images, the server of the official redis image."""
+    rows = []
+    env = dict(e.split("=", 1) for e in
+               docker("image", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", image,
+                      text=True).split("\n") if "=" in e)
+    py = env.get("PYTHON_VERSION", "")
+    if py:
+        lic = docker_cp_tar(cid, "/usr/local/lib/python%s/LICENSE.txt" % ".".join(py.split(".")[:2]))
+        if lic is None:
+            raise RuntimeError("%s: PYTHON_VERSION=%s, ale brak LICENSE.txt Pythona" % (image, py))
+        rows.append(row("Python (interpreter, /usr/local)", py, ["PSF-2.0"],
+                        store.add(next(iter(tar_files(lic).values()))), "https://www.python.org/"))
+    repo, _, tag = image.rpartition(":")
+    if repo in ("redis", "docker.io/library/redis"):
+        # the image carries no licence file; the text of exactly this version from the project
+        text = subprocess.run(["curl", "-fsSL", "https://raw.githubusercontent.com/redis/redis/%s/LICENSE.txt" % tag],
+                              check=True, capture_output=True).stdout
+        rows.append(row("Redis (serwer, /usr/local/bin)", tag, ["AGPL-3.0-only OR RSALv2 OR SSPLv1"],
+                        store.add(text), "https://redis.io/"))
+    return rows
+
+
+def images(store):
+    names = os.environ.get("BPP_LICENCJE_IMAGES", "").split() or [  # the variable: for testing only
+        n for n in docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", text=True).split()
+        if "<none>" not in n]
+    result = []
+    for image in sorted(names):
+        digest = docker("image", "inspect", "--format", "{{join .RepoDigests \" \"}}", image, text=True).strip()
+        cid = docker("create", "--network", "none", image, text=True).strip()
+        try:
+            item = {"image": image, "digest": digest, "packages": image_packages(store, cid),
+                    "main": built_from_source(store, image, cid),
+                    "app_license": "", "third_party": "", "python": []}
+            app = docker_cp_tar(cid, "/app/LICENSE")
+            if app is not None:
+                item["app_license"] = store.add(next(iter(tar_files(app).values())))
+            third = docker_cp_tar(cid, "/app/THIRD_PARTY_LICENSES.txt")
+            if third is not None:
+                item["third_party"] = store.add(next(iter(tar_files(third).values())))
+            else:
+                item["python"] = venv_packages(store, cid)
+        finally:
+            docker("rm", cid)
+        result.append(item)
+    return result
+
+
+# ---- output ---------------------------------------------------------------------------------------------
+
+CSS = """
+:root{color-scheme:light dark;--fg:#1d1d1f;--bg:#fff;--muted:#666;--line:#ddd;--link:#0b5cad}
+@media (prefers-color-scheme:dark){:root{--fg:#e8e8e8;--bg:#161616;--muted:#a0a0a0;--line:#333;--link:#7db7ff}}
+body{font:15px/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg);max-width:1100px;margin:0 auto;padding:16px}
+h1{font-size:1.6em}h2{margin-top:2em;border-bottom:1px solid var(--line)}a{color:var(--link)}
+table{border-collapse:collapse;width:100%;font-size:.9em}td,th{border-bottom:1px solid var(--line);padding:3px 6px;text-align:left;vertical-align:top}
+th{position:sticky;top:0;background:var(--bg)}.muted{color:var(--muted)}code{font-size:.95em}
+details{margin:1em 0}summary{cursor:pointer;font-weight:600}.wrap{overflow-x:auto}
+"""
+
+
+def h(s):
+    return html.escape(str(s))
+
+
+def table(rows):
+    out = ['<div class="wrap"><table><tr><th>Składnik</th><th>Wersja</th><th>Licencja</th><th>Tekst licencji</th></tr>']
+    for r in rows:
+        name = h(r["name"])
+        if r["homepage"].startswith(("http://", "https://")):
+            name = '<a href="%s" rel="noopener">%s</a>' % (h(r["homepage"]), name)
+        link = '<a href="%s">tekst</a>' % h(r["link"]) if r["link"] else '<span class="muted">brak pliku</span>'
+        out.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td></tr>"
+                   % (name, h(r["version"]), h(", ".join(r["licenses"])) or '<span class="muted">zob. tekst</span>', link))
+    out.append("</table></div>")
+    return "\n".join(out)
+
+
+def write_html(path, version, tag, host_rows, extra_rows, imgs):
+    p = ['<!doctype html><html lang="pl"><head><meta charset="utf-8">'
+         '<meta name="viewport" content="width=device-width,initial-scale=1">'
+         "<title>Licencje - maszyna wirtualna BPP</title><style>%s</style></head><body>" % CSS]
+    p.append("<h1>Dołączone oprogramowanie i licencje</h1>")
+    p.append("<p>Maszyna wirtualna BPP <b>%s</b>, obrazy BPP <b>%s</b>. Spis wygenerowany %s.</p>"
+             % (h(version), h(tag), date.today().isoformat()))
+    p.append("<p>Maszyna zawiera oprogramowanie wielu autorów, każde na własnej licencji. Poniżej są wszystkie "
+             "składniki z tekstami licencji. Kod źródłowy pakietów Debiana: "
+             '<a href="https://sources.debian.org/">sources.debian.org</a> i '
+             '<a href="https://snapshot.debian.org/">snapshot.debian.org</a> (po nazwie i wersji pakietu); '
+             'BPP: <a href="https://github.com/iplweb/bpp">github.com/iplweb/bpp</a>; maszyna wirtualna: '
+             '<a href="https://github.com/iplweb/bpp-vm">github.com/iplweb/bpp-vm</a>. '
+             'Ten sam spis jako tekst: <a href="LICENCJE.txt">LICENCJE.txt</a> '
+             "(w maszynie: <code>/opt/bpp/share/licencje/</code>).</p>")
+    p.append("<h2>Składniki spoza pakietów</h2>" + table(extra_rows))
+    p.append("<h2>Kontenery (Docker)</h2>")
+    for img in imgs:
+        p.append("<h3><code>%s</code></h3>" % h(img["image"]))
+        if img["digest"]:
+            p.append('<p class="muted"><code>%s</code></p>' % h(img["digest"]))
+        links = []
+        if img["app_license"]:
+            links.append('<a href="%s">licencja aplikacji (LICENSE)</a>' % h(img["app_license"]))
+        if img["third_party"]:
+            links.append('<a href="%s">licencje bibliotek użytych przez BPP (THIRD_PARTY_LICENSES.txt)</a>'
+                         % h(img["third_party"]))
+        if links:
+            p.append("<p>%s</p>" % " · ".join(links))
+        if img["main"]:
+            p.append(table(img["main"]))
+        if img["python"]:
+            p.append("<details><summary>Biblioteki Pythona (%d)</summary>%s</details>"
+                     % (len(img["python"]), table(img["python"])))
+        if img["packages"]:
+            p.append("<details><summary>Pakiety systemu w kontenerze (%d)</summary>%s</details>"
+                     % (len(img["packages"]), table(img["packages"])))
+    p.append("<h2>Pakiety systemu maszyny (Debian, %d)</h2>" % len(host_rows))
+    p.append(table(host_rows))
+    p.append("</body></html>")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(p))
+
+
+def text_rows(rows, indent="  "):
+    lines = []
+    for r in rows:
+        lines.append("%s%s %s  [%s]  %s" % (indent, r["name"], r["version"], ", ".join(r["licenses"]) or "-",
+                                             r["link"] or "(brak pliku licencji)"))
+    return lines
+
+
+def write_text(path, version, tag, host_rows, extra_rows, imgs):
+    t = ["DOŁĄCZONE OPROGRAMOWANIE I LICENCJE - maszyna wirtualna BPP %s (obrazy BPP %s)" % (version, tag),
+         "Wygenerowano %s. Każdy wiersz: składnik, wersja, [licencja], plik z pełnym tekstem licencji" % date.today().isoformat(),
+         "(ścieżki względem /opt/bpp/share/licencje/; w przeglądarce: http://<adres maszyny>/licencje/).",
+         "Kod źródłowy pakietów Debiana: https://sources.debian.org/, https://snapshot.debian.org/",
+         "", "== Składniki spoza pakietów =="]
+    t += text_rows(extra_rows)
+    for img in imgs:
+        t += ["", "== Kontener %s ==" % img["image"]]
+        if img["digest"]:
+            t.append("  " + img["digest"])
+        t += text_rows(img["main"])
+        if img["app_license"]:
+            t.append("  Licencja aplikacji: " + img["app_license"])
+        if img["third_party"]:
+            t.append("  Licencje bibliotek BPP: " + img["third_party"])
+        if img["python"]:
+            t += ["  -- biblioteki Pythona --"] + text_rows(img["python"], "    ")
+        if img["packages"]:
+            t += ["  -- pakiety systemu w kontenerze --"] + text_rows(img["packages"], "    ")
+    t += ["", "== Pakiety systemu maszyny (Debian) =="] + text_rows(host_rows)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(t) + "\n")
+
+
+def main():
+    tmp = OUT + ".new"
+    if os.path.exists(tmp):  # leftover of an interrupted run
+        shutil.rmtree(tmp)
+    os.makedirs(tmp)
+    store = Store(tmp)
+    version = read(BPP_HOME + "/version").strip() if os.path.isfile(BPP_HOME + "/version") else "?"
+    tag = read(BPP_HOME + "/image-tag").strip() if os.path.isfile(BPP_HOME + "/image-tag") else "?"
+    host_rows, extra_rows, imgs = host_packages(store), extras(store), images(store)
+    write_html(os.path.join(tmp, "index.html"), version, tag, host_rows, extra_rows, imgs)
+    write_text(os.path.join(tmp, "LICENCJE.txt"), version, tag, host_rows, extra_rows, imgs)
+    for root, dirs, files in os.walk(tmp):
+        os.chmod(root, 0o755)
+        for f in files:
+            os.chmod(os.path.join(root, f), 0o644)
+    if os.path.exists(OUT):  # replaced as a whole: no stale files from removed images
+        shutil.rmtree(OUT)
+    os.rename(tmp, OUT)
+    print("%s: %d pakietów maszyny, %d kontenerów, %d tekstów licencji"
+          % (OUT, len(host_rows), len(imgs), len(store.saved)))
+
+
+if __name__ == "__main__":
+    main()

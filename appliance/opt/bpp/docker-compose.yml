@@ -175,6 +175,7 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/starting.html:/usr/share/nginx/bpp/starting.html:ro
+      - ./share/licencje:/usr/share/nginx/licencje:ro
       - ./state/ssl:/etc/nginx/ssl:ro
       - staticfiles:/var/www/html/staticroot:ro
       - media:/var/www/html/mediaroot:ro
