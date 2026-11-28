@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Obsluga listy hostow (CSV): localhost i adresy IPv4.
+# Obsluga listy hostow (CSV): localhost, adresy IPv4 i nazwy mDNS (<nazwa>.local, nadaje je Avahi).
 
 # BPP answers on 443 (bridged network: https://<IP>/) and on 8443 (the same nginx; with NAT the host
 # forwards its port 8443 to it, so the browser shows https://localhost:8443/). CSRF has to accept both origins.
@@ -15,17 +15,23 @@ _hosts_is_ipv4() {
   done
 }
 
-# hosts_validate <csv> -> 0 gdy kazdy element to localhost albo IPv4.
+# _hosts_is_mdns <name> -> 0 for a single-label mDNS name such as bpp.local or bpp-2.local (what Avahi
+# announces; on a name conflict in the LAN it appends -2, -3, ...).
+_hosts_is_mdns() {
+  [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$ ]]
+}
+
+# hosts_validate <csv> -> 0 gdy kazdy element to localhost, IPv4 albo nazwa .local.
 hosts_validate() {
   local csv="$1" h
   local -a items
   [ -n "$csv" ] || return 1
   [[ "$csv" != *$'\n'* ]] || return 1
   # Caly lancuch naraz: brak pustych elementow, przecinkow na brzegach i podwojnych.
-  [[ "$csv" =~ ^[a-z0-9.]+(,[a-z0-9.]+)*$ ]] || return 1
+  [[ "$csv" =~ ^[a-z0-9.-]+(,[a-z0-9.-]+)*$ ]] || return 1
   IFS=, read -ra items <<<"$csv"
   for h in "${items[@]}"; do
-    [ "$h" = localhost ] || _hosts_is_ipv4 "$h" || return 1
+    [ "$h" = localhost ] || _hosts_is_ipv4 "$h" || _hosts_is_mdns "$h" || return 1
   done
 }
 
