@@ -68,7 +68,8 @@ dla procesorów x64.
    [niżej](#adres-bpplocal-i-sieć-w-eksploratorze-windows)). Ostrzeżenie o certyfikacie jest normalne
    (certyfikat wystawia maszyna) — **Zaawansowane → Przejdź do…**, albo
    zaimportuj certyfikat CA z `http://<adres>/bpp-ca.crt` jako zaufany urząd.
-4. **Kreator konfiguracji BPP**: załóż konto administratora i wpisz dane
+4. **Kreator konfiguracji BPP**: załóż konto administratora, a potem utwórz
+   dane demo (fikcyjna uczelnia, motyw do wyboru) albo wpisz dane swojej
    uczelni. Zrób to od razu — dopóki konta nie ma, kreator może otworzyć każdy
    w sieci lokalnej.
 
@@ -177,13 +178,12 @@ sieć mostkowa), np. `virt-install --import --disk bpp.qcow2 --osinfo debian13
 
 ## Dane demo
 
-Fikcyjna uczelnia do testów: ok. 200 autorów i 1500 publikacji, do wyboru
-motyw `realistyczny`, `lem` albo `wiedzmin`. Generowanie trwa kilka minut.
+Fikcyjna uczelnia do testów: ok. 200 autorów i 1500 publikacji, w jednym
+z kilku motywów. Generowanie trwa kilka minut.
 
 **W kreatorze konfiguracji BPP** (`https://<adres>/setup`): zaraz po
 utworzeniu konta administratora kreator proponuje utworzenie danych demo —
-wybierz motyw i potwierdź. (Ten krok jest w kreatorze od kolejnego wydania
-BPP.)
+wybierz motyw i potwierdź; postęp widać na ekranie.
 
 **Z konsoli maszyny** — po zalogowaniu (użytkownik `bpp`, hasło `bpp` — system
 każe je zmienić):
@@ -239,6 +239,16 @@ uruchomi się wtedy ponownie).
   karta Intel E1000, sieć mostkowa. Obraz bootuje też w trybie UEFI.
 - Ekran konsoli (logo, stan, adres) to plik `/etc/issue.d/50-bpp.issue`,
   który `bpp-boot` przepisuje przy każdej zmianie stanu.
+- Konsola ma stałą rozdzielczość 1024x768 i czcionkę Terminus 12x24
+  (85x32 znaki) na każdym hipernadzorcy.
+- Narzędzia gościa: `open-vm-tools` (VMware), `qemu-guest-agent`,
+  `hyperv-daemons` oraz z VirtualBox Guest Additions sam `VBoxService`
+  (synchronizacja czasu, adres IP i system widoczne w VirtualBoxie,
+  wyłączanie z poziomu VirtualBoxa) w wersji aktualnej w chwili budowy.
+  Moduły jądra są te wbudowane w jądro Debiana — nic się nie kompiluje,
+  aktualizacja jądra ich nie psuje. Informacje dla VirtualBoxa (adres IP,
+  wersja systemu) trafiają tylko do programu VirtualBox na tym samym
+  komputerze, nigdzie dalej.
 
 ---
 
@@ -259,6 +269,14 @@ build/make-ova.sh 0.1.0                  # -> dist/bpp-vm-0.1.0.ova
 ```
 
 Wydawany jest **tylko plik OVA** (do Releases trafia `bpp-vm-<wersja>.ova`).
+
+**Wydanie** buduje GitHub Actions (`.github/workflows/release.yml`, runner
+z KVM), więc 1,7 GB nie idzie przez łącze programisty: push tagu `v<wersja>`
+(tag obrazów BPP ze zmiennej repo `BPP_IMAGE_TAG`) albo ręcznie: Actions →
+release → Run workflow (wersja, tag obrazów). Wersja z sufiksem (`0.2.0-rc1`)
+wychodzi jako pre-release. Pliki zostają tylko w **3 najnowszych wydaniach**
+— starsze zachowują opis, ich OVA jest usuwany. Limit pliku w Releases to
+2 GiB; workflow przerywa się, jeśli OVA go przekroczy.
 `build/make-vhdx.sh 0.1.0` (dysk Hyper-V, `dist/bpp-vm-0.1.0-hyperv.zip`)
 zostaje w repozytorium jako opcja, ale nie jest wydawany — na Windowsie
 polecamy [bpp-wsl](https://github.com/iplweb/bpp-wsl).

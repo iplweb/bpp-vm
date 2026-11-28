@@ -24,7 +24,49 @@ apt-get install -y --no-install-recommends \
   ca-certificates curl jq openssl util-linux iproute2 sudo less nano \
   cloud-guest-utils e2fsprogs systemd-resolved console-setup \
   open-vm-tools qemu-guest-agent hyperv-daemons \
-  python3 avahi-daemon avahi-utils libnss-mdns samba wsdd2
+  python3 avahi-daemon avahi-utils libnss-mdns samba wsdd2 bzip2
+
+step "VirtualBox Guest Additions (VBoxService)"
+# Only the user-space part of the current Guest Additions (VBoxService: time sync, the guest's IP address
+# and OS for VirtualBox's manager, shutdown requests; VBoxControl; mount.vboxsf). The kernel modules are
+# the ones built into Debian's kernel (vboxguest, vboxsf), so nothing is compiled and kernel updates
+# cannot break them. On other hypervisors the service does not start (ConditionVirtualization=oracle).
+vbox_base=https://download.virtualbox.org/virtualbox
+vbox_ver="$(curl -fsSL "$vbox_base/LATEST-STABLE.TXT")"
+[[ "$vbox_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Nieprawidłowa wersja VirtualBoxa: $vbox_ver" >&2; exit 1; }
+ga_iso="VBoxGuestAdditions_$vbox_ver.iso"
+ga_tmp="$(mktemp -d)"
+curl -fsSL "$vbox_base/$vbox_ver/SHA256SUMS" -o "$ga_tmp/SHA256SUMS"
+curl -fsSL "$vbox_base/$vbox_ver/$ga_iso" -o "$ga_tmp/$ga_iso"
+(cd "$ga_tmp" && grep -F "*$ga_iso" SHA256SUMS | sed 's/ \*/  /' | sha256sum -c -)
+mkdir "$ga_tmp/iso" "$ga_tmp/run" "$ga_tmp/files"
+mount -o loop,ro "$ga_tmp/$ga_iso" "$ga_tmp/iso"
+# --nox11: makeself would otherwise try to open a terminal window
+sh "$ga_tmp/iso/VBoxLinuxAdditions.run" --nox11 --noexec --target "$ga_tmp/run" >/dev/null
+umount "$ga_tmp/iso"
+tar -xjf "$ga_tmp/run/VBoxGuestAdditions-amd64.tar.bz2" -C "$ga_tmp/files" sbin/VBoxService bin/VBoxControl other/mount.vboxsf LICENSE
+install -m 0755 "$ga_tmp/files/sbin/VBoxService" /usr/sbin/VBoxService
+install -m 0755 "$ga_tmp/files/bin/VBoxControl" /usr/bin/VBoxControl
+install -m 0755 "$ga_tmp/files/other/mount.vboxsf" /usr/sbin/mount.vboxsf
+install -D -m 0644 "$ga_tmp/files/LICENSE" /usr/share/doc/virtualbox-guest-additions/LICENSE
+echo "$vbox_ver" >/usr/share/doc/virtualbox-guest-additions/VERSION
+echo "BPP-GUEST-ADDITIONS $vbox_ver"
+rm -rf "$ga_tmp"
+cat >/etc/systemd/system/vboxservice.service <<'UNIT'
+[Unit]
+Description=VirtualBox Guest Additions (VBoxService)
+ConditionVirtualization=oracle
+After=systemd-modules-load.service
+
+[Service]
+ExecStartPre=/sbin/modprobe vboxguest
+ExecStart=/usr/sbin/VBoxService --foreground
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable vboxservice.service
 
 step "Docker CE"
 install -m 0755 -d /etc/apt/keyrings
@@ -111,12 +153,18 @@ if [ -f /etc/default/grub ]; then
   sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' /etc/default/grub
   # tty0 last = the primary console: boot messages on the hypervisor's screen, still a copy on ttyS0
   # quiet + loglevel=3: container network messages (veth, bridge) must not scroll the status screen away
-  sed -i -E 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,115200 console=tty0 quiet loglevel=3"/' /etc/default/grub
+  # video=1024x768: a fixed console size on every hypervisor (VirtualBox's VMSVGA would pick 1280x800,
+  # VMware 1024x768...) - with the 12x24 font below that is 85x32 characters, enough for the 80x25 status screen
+  sed -i -E 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,115200 console=tty0 video=1024x768 quiet loglevel=3"/' /etc/default/grub
+  # the same mode for GRUB and for the firmware framebuffer used before the DRM driver loads
+  grep -q '^GRUB_GFXMODE=' /etc/default/grub || echo 'GRUB_GFXMODE=1024x768' >>/etc/default/grub
+  grep -q '^GRUB_GFXPAYLOAD_LINUX=' /etc/default/grub || echo 'GRUB_GFXPAYLOAD_LINUX=keep' >>/etc/default/grub
   update-grub
 fi
-# Console font: Terminus 8x16 with Polish letters AND the half blocks (U+2580, U+2584) of the logo on the
-# status screen - the "Vietnamese" set of console-setup has both (Lat2 and Uni2 lack the half blocks)
-sed -i -E 's/^CODESET=.*/CODESET="Vietnamese"/; s/^FONTFACE=.*/FONTFACE="Terminus"/; s/^FONTSIZE=.*/FONTSIZE="8x16"/' \
+# Console font: Terminus 12x24 (8x16 was too small to read) with Polish letters AND the half blocks (U+2580,
+# U+2584) of the logo on the status screen - the "Vietnamese" set of console-setup has both (Lat2 and Uni2
+# lack the half blocks)
+sed -i -E 's/^CODESET=.*/CODESET="Vietnamese"/; s/^FONTFACE=.*/FONTFACE="Terminus"/; s/^FONTSIZE=.*/FONTSIZE="12x24"/' \
   /etc/default/console-setup
 echo 'kernel.printk = 3 4 1 3' >/etc/sysctl.d/20-bpp-quiet-console.conf
 # tty1 shows only the current status: clear the screen before each login prompt (Debian's default keeps it)
