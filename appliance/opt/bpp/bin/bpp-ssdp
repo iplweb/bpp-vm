@@ -1,0 +1,350 @@
+#!/usr/bin/python3
+"""bpp-ssdp - announces the BPP virtual machine as a UPnP device (SSDP), run by bpp-ssdp.service.
+
+Windows Explorer lists UPnP devices of the local network under "Network" ("Sieć", group "Other devices");
+a double click opens the device's presentationURL - here the BPP address, https://<IP of the machine>/.
+The IP rather than bpp.local, because the IP works on every computer, also one without mDNS.
+
+What it does, standard library only:
+  - multicast NOTIFY ssdp:alive on 239.255.255.250:1900 at start and every ANNOUNCE_INTERVAL s, on every
+    LAN interface (docker bridges and veths left out), and ssdp:byebye when stopped,
+  - answers M-SEARCH (ssdp:all, upnp:rootdevice, its uuid, its device type) with a unicast response,
+  - serves the device description (/bpp.xml) and the icons over HTTP on HTTP_PORT.
+
+The device's UDN (uuid) is per machine: made at the first start in /var/lib/bpp/ssdp-uuid, never in the
+image (build/provision.sh removes /var/lib/bpp).
+"""
+import email.utils
+import errno
+import html
+import http.server
+import ipaddress
+import logging
+import os
+import random
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+BPP_HOME = os.environ.get("BPP_HOME", "/opt/bpp")
+UUID_FILE = os.environ.get("BPP_SSDP_UUID_FILE", "/var/lib/bpp/ssdp-uuid")
+HOSTS_FILE = os.path.join(BPP_HOME, "state", "hosts")
+ICON_DIR = os.path.join(BPP_HOME, "share")
+ICONS = (("bpp-48.png", 48), ("bpp-120.png", 120))
+
+SSDP_ADDR = "239.255.255.250"
+SSDP_PORT = 1900
+HTTP_PORT = int(os.environ.get("BPP_SSDP_HTTP_PORT", "49494"))
+MAX_AGE = 1800
+ANNOUNCE_INTERVAL = 600  # well below MAX_AGE / 2, as UPnP asks
+DEVICE_TYPE = "urn:schemas-upnp-org:device:Basic:1"
+FRIENDLY_NAME = "BPP — Bibliografia Publikacji Pracowników"
+SKIP_IFACES = ("docker", "br-", "veth", "lo")
+
+log = logging.getLogger("bpp-ssdp")
+
+
+def read_text(path, default=""):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return default
+
+
+def machine_uuid():
+    """The device's uuid, made once per machine."""
+    value = read_text(UUID_FILE)
+    if value:
+        try:
+            return str(uuid.UUID(value))
+        except ValueError:
+            log.warning("%s is not a uuid (%r), making a new one", UUID_FILE, value)
+    value = str(uuid.uuid4())
+    os.makedirs(os.path.dirname(UUID_FILE), mode=0o755, exist_ok=True)
+    tmp = UUID_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(value + "\n")
+    os.replace(tmp, UUID_FILE)
+    log.info("new device uuid %s", value)
+    return value
+
+
+def lan_addresses():
+    """IPv4 addresses of the LAN interfaces: [(interface, address), ...]."""
+    out = subprocess.run(
+        ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    result = []
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[2] != "inet" or fields[1].startswith(SKIP_IFACES):
+            continue
+        result.append((fields[1], fields[3].split("/")[0]))
+    return result
+
+
+def mdns_name():
+    """The machine's .local name from the host list bpp-boot gave bpp-ctl (bpp.local, bpp-2.local...)."""
+    for host in read_text(HOSTS_FILE).split(","):
+        if host.endswith(".local"):
+            return host
+    return ""
+
+
+def local_address_for(peer):
+    """The address of this machine the peer reaches it at (picked by the routing table, nothing is sent)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((peer, SSDP_PORT))
+        return s.getsockname()[0]
+
+
+class Device:
+    def __init__(self):
+        self.uuid = machine_uuid()
+        self.udn = "uuid:" + self.uuid
+        self.version = read_text(os.path.join(BPP_HOME, "version"), "?")
+        self.server = f"Linux/{os.uname().release} UPnP/1.0 BPP/{self.version}"
+        self.boot_id = int(time.time())
+
+    def targets(self):
+        """(NT/ST, USN) pairs a root device announces."""
+        return [
+            ("upnp:rootdevice", f"{self.udn}::upnp:rootdevice"),
+            (self.udn, self.udn),
+            (DEVICE_TYPE, f"{self.udn}::{DEVICE_TYPE}"),
+        ]
+
+    def location(self, addr):
+        return f"http://{addr}:{HTTP_PORT}/bpp.xml"
+
+    def description(self, addr):
+        name = mdns_name()
+        friendly = FRIENDLY_NAME if name in ("", "bpp.local") else f"{FRIENDLY_NAME} ({name})"
+        icons = "".join(
+            f"<icon><mimetype>image/png</mimetype><width>{size}</width><height>{size}</height>"
+            f"<depth>32</depth><url>/{fname}</url></icon>"
+            for fname, size in ICONS
+            if os.path.exists(os.path.join(ICON_DIR, fname))
+        )
+        e = html.escape
+        return (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<root xmlns="urn:schemas-upnp-org:device-1-0">'
+            "<specVersion><major>1</major><minor>0</minor></specVersion>"
+            f"<URLBase>http://{addr}:{HTTP_PORT}/</URLBase>"
+            "<device>"
+            f"<deviceType>{DEVICE_TYPE}</deviceType>"
+            f"<friendlyName>{e(friendly)}</friendlyName>"
+            "<manufacturer>IPLweb</manufacturer>"
+            "<manufacturerURL>https://www.iplweb.pl/</manufacturerURL>"
+            "<modelDescription>BPP — Bibliografia Publikacji Pracowników, maszyna wirtualna do testów</modelDescription>"
+            "<modelName>BPP</modelName>"
+            f"<modelNumber>{e(self.version)}</modelNumber>"
+            "<modelURL>https://bpp.iplweb.pl/</modelURL>"
+            f"<UDN>{self.udn}</UDN>"
+            + (f"<iconList>{icons}</iconList>" if icons else "")
+            + f"<presentationURL>https://{addr}/</presentationURL>"
+            "</device></root>\n"
+        ).encode("utf-8")
+
+    def notify(self, addr, nts):
+        for nt, usn in self.targets():
+            lines = [
+                "NOTIFY * HTTP/1.1",
+                f"HOST: {SSDP_ADDR}:{SSDP_PORT}",
+                f"NT: {nt}",
+                f"NTS: {nts}",
+                f"USN: {usn}",
+                f"BOOTID.UPNP.ORG: {self.boot_id}",
+            ]
+            if nts == "ssdp:alive":
+                lines[2:2] = [f"CACHE-CONTROL: max-age={MAX_AGE}", f"LOCATION: {self.location(addr)}",
+                              f"SERVER: {self.server}"]
+            yield ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+    def search_responses(self, st, addr):
+        if st == "ssdp:all":
+            matches = self.targets()
+        else:
+            matches = [(t, usn) for t, usn in self.targets() if t == st]
+        for target, usn in matches:
+            lines = [
+                "HTTP/1.1 200 OK",
+                f"CACHE-CONTROL: max-age={MAX_AGE}",
+                f"DATE: {email.utils.formatdate(usegmt=True)}",
+                "EXT:",
+                f"LOCATION: {self.location(addr)}",
+                f"SERVER: {self.server}",
+                f"ST: {target}",
+                f"USN: {usn}",
+                f"BOOTID.UPNP.ORG: {self.boot_id}",
+            ]
+            yield ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+
+def parse_msearch(data):
+    """Headers of an M-SEARCH request (upper-case keys), or None for anything else."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.split("\r\n")
+    if not lines[0].upper().startswith("M-SEARCH * HTTP/1.1"):
+        return None
+    headers = {}
+    for line in lines[1:]:
+        key, sep, value = line.partition(":")
+        if sep:
+            headers[key.strip().upper()] = value.strip()
+    if headers.get("MAN", "").strip('"') != "ssdp:discover":
+        return None
+    return headers
+
+
+class SSDPServer:
+    def __init__(self, device):
+        self.device = device
+        self.joined = set()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("", SSDP_PORT))
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+
+    def refresh_membership(self):
+        """Joins the SSDP group on LAN addresses that appeared since the last call; returns the addresses."""
+        addrs = lan_addresses()
+        for iface, addr in addrs:
+            if addr in self.joined:
+                continue
+            mreq = struct.pack("4s4s", socket.inet_aton(SSDP_ADDR), socket.inet_aton(addr))
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE:  # EADDRINUSE: already a member there
+                    raise
+            self.joined.add(addr)
+            log.info("listening on %s (%s)", iface, addr)
+        # addresses that went away: the kernel dropped the membership with the address
+        self.joined &= {addr for _, addr in addrs}
+        return addrs
+
+    def announce(self, nts):
+        for _iface, addr in lan_addresses():
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(addr))
+            for packet in self.device.notify(addr, nts):
+                try:
+                    self.sock.sendto(packet, (SSDP_ADDR, SSDP_PORT))
+                except OSError:
+                    log.exception("NOTIFY %s via %s failed", nts, addr)
+
+    def handle(self, data, peer):
+        headers = parse_msearch(data)
+        if headers is None:
+            return
+        st = headers.get("ST", "")
+        try:
+            mx = min(max(int(headers.get("MX", "1")), 1), 5)
+        except ValueError:
+            mx = 1
+        try:
+            addr = local_address_for(peer[0])
+        except OSError:
+            log.warning("no route back to %s", peer[0])
+            return
+        if ipaddress.ip_address(addr).is_loopback and not ipaddress.ip_address(peer[0]).is_loopback:
+            return
+        responses = list(self.device.search_responses(st, addr))
+        if not responses:
+            return
+        # UPnP: answer after a random delay within MX; short here - only a handful of devices per LAN
+        time.sleep(random.uniform(0, min(mx, 1)))
+        for packet in responses:
+            self.sock.sendto(packet, peer)
+
+    def serve(self, stop):
+        self.refresh_membership()
+        self.announce("ssdp:alive")
+        next_announce = time.monotonic() + ANNOUNCE_INTERVAL
+        next_refresh = time.monotonic() + 30
+        while not stop.is_set():
+            try:
+                ready, _, _ = select.select([self.sock], [], [], 5)
+                if ready:
+                    data, peer = self.sock.recvfrom(4096)
+                    self.handle(data, peer)
+                now = time.monotonic()
+                if now >= next_refresh:
+                    # a new address (DHCP, a cable plugged in) is announced right away
+                    before = set(self.joined)
+                    self.refresh_membership()
+                    if self.joined - before:
+                        next_announce = now
+                    next_refresh = now + 30
+                if now >= next_announce:
+                    self.announce("ssdp:alive")
+                    next_announce = now + ANNOUNCE_INTERVAL
+            except (OSError, subprocess.CalledProcessError):
+                # one bad packet or a network hiccup must not stop the announcements
+                log.exception("SSDP loop error")
+                time.sleep(1)
+        self.announce("ssdp:byebye")
+
+
+def make_http_handler(device):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "BPP-SSDP"
+        sys_version = ""
+
+        def do_GET(self):
+            addr = self.connection.getsockname()[0]
+            if self.path == "/bpp.xml":
+                self._send(200, 'text/xml; charset="utf-8"', device.description(addr))
+                return
+            for fname, _size in ICONS:
+                if self.path == "/" + fname:
+                    try:
+                        with open(os.path.join(ICON_DIR, fname), "rb") as f:
+                            self._send(200, "image/png", f.read())
+                    except FileNotFoundError:
+                        break
+                    return
+            self._send(404, "text/plain; charset=utf-8", b"not found\n")
+
+        def _send(self, code, ctype, body):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            log.debug("http %s " + fmt, self.client_address[0], *args)
+
+    return Handler
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
+    device = Device()
+    httpd = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), make_http_handler(device))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    log.info("BPP SSDP: %s, description on port %d", device.udn, HTTP_PORT)
+    SSDPServer(device).serve(stop)
+    httpd.shutdown()
+
+
+if __name__ == "__main__":
+    main()

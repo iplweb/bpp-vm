@@ -2,7 +2,8 @@
 Description=BPP - Bibliografia Publikacji Pracowników
 Documentation=https://github.com/iplweb/bpp-vm
 Wants=network-online.target docker.service
-After=network-online.target docker.service
+# avahi (the .local name) and smbd are restarted by bpp-boot when it points them at the LAN interfaces
+After=network-online.target docker.service avahi-daemon.service smbd.service wsdd2.service
 
 [Service]
 Type=oneshot

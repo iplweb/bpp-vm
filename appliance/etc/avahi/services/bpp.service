@@ -1,0 +1,17 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- BPP in DNS-SD (Bonjour): the web application. Avahi renames a service whose name is taken in the LAN
+     (two copies of the machine) by itself. The backups share: bpp-smb.service. -->
+<service-group>
+  <name>BPP — Bibliografia Publikacji Pracowników</name>
+  <service>
+    <type>_https._tcp</type>
+    <port>443</port>
+    <txt-record>path=/</txt-record>
+  </service>
+  <service>
+    <type>_http._tcp</type>
+    <port>80</port>
+    <txt-record>path=/</txt-record>
+  </service>
+</service-group>

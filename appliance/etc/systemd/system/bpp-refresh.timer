@@ -1,0 +1,9 @@
+[Unit]
+Description=BPP - sprawdzanie zmian adresu co 2 minuty
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

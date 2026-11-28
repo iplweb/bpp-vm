@@ -1,0 +1,25 @@
+[Unit]
+Description=BPP - ogłoszenie w sieci lokalnej (SSDP/UPnP, Eksplorator Windows -> Sieć)
+Documentation=https://github.com/iplweb/bpp-vm
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/opt/bpp/bin/bpp-ssdp
+Restart=on-failure
+RestartSec=5
+# Root only for its uuid in /var/lib/bpp (StateDirectory); the rest of the system is read-only for it
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+StateDirectory=bpp
+StateDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

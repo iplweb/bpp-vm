@@ -2,6 +2,8 @@
 """Regenerates appliance/opt/bpp/share/logo.ansi - the BPP logo on the VM console login screen.
 
     python3 build/make-logo.py > appliance/opt/bpp/share/logo.ansi
+    python3 build/make-logo.py --png 48 > appliance/opt/bpp/share/bpp-48.png    # UPnP icons (bpp-ssdp)
+    python3 build/make-logo.py --png 120 > appliance/opt/bpp/share/bpp-120.png
 
 The logo (https://bpp.iplweb.pl/, also bpp-wsl installer/assets/logo.png) is a stack of tilted pages - two
 light ones behind an orange front page with white lines and a picture box - next to the words
@@ -14,7 +16,9 @@ console font Vietnamese-Terminus16, see provision.sh). Colours are the 16 of the
 30-37/90-97, background only the 8 dark ones (40-47). The output has no backslashes: agetty treats them as
 escapes in /etc/issue.d files.
 """
+import struct
 import sys
+import zlib
 
 ESC = "\x1b"
 
@@ -45,8 +49,18 @@ COLORS = {
     "o": 33,  # the orange front page -> brown, #aa5500 on the VT
     "w": 97,  # its white lines -> bright white
 }
-WORDS = {2: "Bibliografia", 4: "Publikacji", 6: "Pracowników"}  # character row -> word
-WORDS_FG = 33  # the brown/orange of the lettering in the logo
+# The same icon as a PNG (UPnP device icon in Windows Explorer): the logo's own colours, not the VT's.
+PNG_COLORS = {"y": (0xF6, 0xC0, 0x8D), "o": (0xE5, 0x76, 0x1F), "w": (0xFF, 0xFF, 0xFF)}
+# character row -> the text next to the icon, as (text, SGR colour or None for the default) pieces: the words
+# of the logo in its brown/orange lettering, and on the last row what this machine is (the status screen has
+# 25 rows - one row saved here)
+LETTERING = 33
+WORDS = {
+    2: [("Bibliografia", LETTERING)],
+    4: [("Publikacji", LETTERING)],
+    6: [("Pracowników", LETTERING)],
+    8: [("maszyna wirtualna do ", None), ("TESTÓW", 91)],
+}
 INDENT = "  "
 GAP = "   "  # between the icon and the words
 
@@ -84,16 +98,40 @@ def render():
                 state = (fg, bg)
             line += ch
         if n in WORDS:  # the icon keeps its full width, so the words line up
-            line += f"{ESC}[0m" + GAP + f"{ESC}[{WORDS_FG}m{WORDS[n]}{ESC}[0m"
+            line += f"{ESC}[0m" + GAP + "".join(f"{ESC}[{fg or 0}m{text}" for text, fg in WORDS[n]) + f"{ESC}[0m"
         else:
             line = line.rstrip(" ") + f"{ESC}[0m"
         out.append(line)
     return "\n".join(out) + "\n"
 
 
+def png(size):
+    """The icon as a square RGBA PNG of size x size pixels (nearest-neighbour, transparent margins)."""
+    rows = ICON.strip("\n").split("\n")
+    side = max(len(rows), len(rows[0]))
+    top, left = (side - len(rows)) // 2, (side - len(rows[0])) // 2
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)  # filter: none
+        sy = y * side // size - top
+        for x in range(size):
+            sx = x * side // size - left
+            c = rows[sy][sx] if 0 <= sy < len(rows) and 0 <= sx < len(rows[0]) else "."
+            raw += bytes(PNG_COLORS[c] + (255,)) if c in PNG_COLORS else b"\0\0\0\0"
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--png" and sys.argv[2].isdigit():
+        sys.stdout.buffer.write(png(int(sys.argv[2])))
+        return
     if len(sys.argv) != 1:
-        sys.exit(f"Użycie: {sys.argv[0]} > appliance/opt/bpp/share/logo.ansi")
+        sys.exit(f"Użycie: {sys.argv[0]} [--png ROZMIAR] > plik")
     text = render()
     assert "\\" not in text
     sys.stdout.write(text)

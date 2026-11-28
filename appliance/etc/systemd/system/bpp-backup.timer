@@ -1,0 +1,10 @@
+[Unit]
+Description=BPP - codzienna kopia zapasowa (02:30)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+# a machine that was off at 02:30 makes the backup after the next boot
+Persistent=true
+
+[Install]
+WantedBy=timers.target

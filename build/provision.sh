@@ -2,10 +2,12 @@
 # Runs INSIDE the build VM (Debian 13 generic cloud image), started by cloud-init from the CIDATA disc
 # (see build-image.sh). Turns the stock image into the BPP appliance:
 #   Docker CE, the BPP stack in /opt/bpp with its images pulled, bpp.service, systemd-networkd DHCP on any
-#   wired NIC, user bpp, guest tools for the common hypervisors; then removes cloud-init and everything
-#   machine-specific (machine-id, SSH host keys, logs) so every imported copy starts as a new machine.
-# Secrets (database password, SECRET_KEY, CA) are NOT made here: bpp-boot makes them at the first boot of
-# each copy. The last line on the serial console is BPP-PROVISION-OK or BPP-PROVISION-FAILED.
+#   wired NIC, user bpp, guest tools for the common hypervisors, announcements in the LAN (Avahi/mDNS,
+#   bpp-ssdp, wsdd2), Samba with the backups share and the daily backup timer; then removes cloud-init and
+#   everything machine-specific (machine-id, SSH host keys, Samba's SID, /var/lib/bpp, logs) so every
+#   imported copy starts as a new machine.
+# Secrets (database password, SECRET_KEY, CA, share password, UPnP/WSD uuids) are NOT made here: bpp-boot
+# makes them at the first boot of each copy. The last line on the serial console is BPP-PROVISION-OK or BPP-PROVISION-FAILED.
 set -Eeuo pipefail
 trap 'echo "BPP-PROVISION-FAILED (line $LINENO)"' ERR
 
@@ -21,7 +23,8 @@ apt-get -y -o Dpkg::Options::=--force-confold full-upgrade
 apt-get install -y --no-install-recommends \
   ca-certificates curl jq openssl util-linux iproute2 sudo less nano \
   cloud-guest-utils e2fsprogs systemd-resolved console-setup \
-  open-vm-tools qemu-guest-agent hyperv-daemons
+  open-vm-tools qemu-guest-agent hyperv-daemons \
+  python3 avahi-daemon avahi-utils libnss-mdns samba wsdd2
 
 step "Docker CE"
 install -m 0755 -d /etc/apt/keyrings
@@ -42,14 +45,34 @@ systemctl restart docker
 
 step "Stos BPP"
 cp -a "$SRC/appliance/." /
-chown -R root:root /opt/bpp /etc/systemd/system/bpp.service /etc/systemd/network /etc/sudoers.d/bpp
+# everything copied belongs to root and is not writable by group/others (the build checkout's umask may be 002)
+(cd "$SRC/appliance" && find . -mindepth 1 -printf '/%P\0') | xargs -0 chown -h root:root
+(cd "$SRC/appliance" && find . -mindepth 1 ! -type l -printf '/%P\0') | xargs -0 chmod go-w
 chmod 0755 /opt/bpp/bin/*
 chmod a+r /opt/bpp/lib/*.sh
 chmod 0440 /etc/sudoers.d/bpp
 install -m 0644 "$SRC/image-tag" /opt/bpp/image-tag
 install -m 0644 "$SRC/version" /opt/bpp/version
 ln -sfn /opt/bpp/bin/bpp-ctl /usr/local/bin/bpp-ctl
-systemctl enable bpp.service
+systemctl enable bpp.service bpp-ssdp.service bpp-backup.timer bpp-refresh.timer
+
+step "Sieć lokalna: mDNS (bpp.local), SSDP, WS-Discovery, Samba (udział z kopiami zapasowymi)"
+# Avahi: IPv4 only; allow-interfaces (the LAN interfaces, not docker bridges) is written by bpp-boot
+sed -i -E 's/^#?[[:space:]]*use-ipv6=.*/use-ipv6=no/; s/^#?[[:space:]]*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=no/;
+  s/^#?[[:space:]]*allow-interfaces=.*/#allow-interfaces=/' /etc/avahi/avahi-daemon.conf
+grep -qx 'use-ipv6=no' /etc/avahi/avahi-daemon.conf
+# until bpp-boot writes the LAN interfaces, Samba listens on loopback only
+printf 'interfaces = lo\nbind interfaces only = yes\n' >/etc/samba/bpp-interfaces.conf
+testparm -s /etc/samba/smb.conf >/dev/null
+# no NetBIOS (smb.conf: disable netbios) and no AD domain controller
+for unit in nmbd.service samba-ad-dc.service; do
+  if systemctl list-unit-files "$unit" >/dev/null 2>&1; then
+    systemctl disable --now "$unit"
+    systemctl mask "$unit"
+  fi
+done
+systemctl enable avahi-daemon.service smbd.service wsdd2.service
+echo "zapora: $(nft list ruleset 2>/dev/null | grep -c . || true) linii reguł nftables"
 
 step "Obrazy BPP"
 tag="$(tr -d '[:space:]' </opt/bpp/image-tag)"
@@ -112,6 +135,8 @@ cat >/etc/motd <<'MOTD'
     sudo bpp-ctl compose logs -f appserver
     sudo bpp-ctl demo lem            dane demo (realistyczny | lem | wiedzmin)
     sudo bpp-ctl diag | less         raport diagnostyczny
+    sudo bpp-ctl backup              kopia zapasowa teraz (codziennie o 02:30 sama)
+    sudo bpp-ctl kopie-haslo         hasło do udziału \\bpp.local\kopie
     sudo systemctl restart bpp       ponowne uruchomienie BPP
 
 MOTD
@@ -124,6 +149,11 @@ apt-get autoremove -y --purge
 apt-get clean
 rm -rf /var/lib/apt/lists/* /var/lib/cloud /etc/cloud /etc/apt/apt.conf.d/99bpp-build
 rm -f /etc/ssh/ssh_host_*
+# Samba makes its machine SID (secrets.tdb) and the user database when smbd first starts - each copy its own
+# one by one: stopped together, the socket's stop cancels the service's job
+for unit in wsdd2.service smbd.service avahi-daemon.socket avahi-daemon.service; do systemctl stop "$unit"; done
+find /var/lib/samba /var/cache/samba -type f \( -name '*.tdb' -o -name '*.ldb' \) -delete
+rm -rf /var/lib/bpp /var/log/samba/*
 : >/etc/machine-id
 rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed
 rm -f /etc/issue.d/50-bpp.issue

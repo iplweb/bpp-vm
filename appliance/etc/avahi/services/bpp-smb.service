@@ -1,0 +1,12 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- The backups share for macOS Finder (Network). Announced here, not by smbd itself (smb.conf: multicast dns
+     register = no): smbd's own registration did not come back after bpp-boot restarted Avahi and Samba.
+     %h is the Avahi host name - bpp, or bpp-2 for a second copy in the same LAN. -->
+<service-group>
+  <name replace-wildcards="yes">BPP (%h)</name>
+  <service>
+    <type>_smb._tcp</type>
+    <port>445</port>
+  </service>
+</service-group>

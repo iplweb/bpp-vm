@@ -18,8 +18,9 @@ Więcej o BPP: **[bpp.iplweb.pl](https://bpp.iplweb.pl/)** · na Windowsie:
 **Do czego służy:** obejrzenie i przetestowanie BPP przed decyzją o wdrożeniu,
 szkolenie, pokaz, próby importu i raportów na danych testowych.
 
-**Do czego się NIE nadaje:** prawdziwa bibliografia uczelni (brak kopii
-zapasowych, konfiguracja nastawiona na wygodę testów), dostęp z internetu
+**Do czego się NIE nadaje:** prawdziwa bibliografia uczelni (kopie zapasowe
+leżą na dysku tej samej maszyny — awaria dysku albo skasowanie maszyny zabiera
+je razem z bazą; konfiguracja nastawiona na wygodę testów), dostęp z internetu
 (certyfikat jest wystawiony lokalnie).
 
 Do pracy produkcyjnej: [bpp-deploy](https://github.com/iplweb/bpp-deploy) —
@@ -57,12 +58,14 @@ dla procesorów x64.
 
    ```
    Stan:    ● BPP działa
-   Adres:   https://192.168.1.57/
+   Adres:   https://bpp.local/  lub  https://192.168.1.57/
    ```
 
    Pod logo BPP: stan (zielony — działa, żółty — trwa uruchamianie,
-   czerwony — błąd) i adres, pod którym BPP jest dostępne.
-3. Otwórz ten adres w przeglądarce. Ostrzeżenie o certyfikacie jest normalne
+   czerwony — błąd), adresy, pod którymi BPP jest dostępne, i udział
+   z kopiami zapasowymi (z hasłem).
+3. Otwórz `https://bpp.local/` w przeglądarce (nie działa? — adres IP, zob.
+   [niżej](#adres-bpplocal-i-sieć-w-eksploratorze-windows)). Ostrzeżenie o certyfikacie jest normalne
    (certyfikat wystawia maszyna) — **Zaawansowane → Przejdź do…**, albo
    zaimportuj certyfikat CA z `http://<adres>/bpp-ca.crt` jako zaufany urząd.
 4. **Kreator konfiguracji BPP**: załóż konto administratora i wpisz dane
@@ -78,6 +81,77 @@ VBoxManage modifyvm BPP --nic1 nat --natpf1 "bpp,tcp,127.0.0.1,8443,,8443"
 
 (przy wyłączonej maszynie) — BPP będzie wtedy pod `https://localhost:8443/`,
 tylko na tym komputerze.
+
+## Adres bpp.local i Sieć w Eksploratorze Windows
+
+Maszyna ogłasza się w sieci lokalnej, więc nie trzeba przepisywać adresu IP:
+
+- **`https://bpp.local/`** — nazwa w sieci lokalnej (mDNS/Bonjour). Działa
+  na Windows 10/11, macOS, iOS, Androidzie i Linuksie z mDNS. Jeśli w tej
+  samej sieci jest druga kopia maszyny, ta, która wystartuje później, dostaje
+  nazwę `bpp-2.local` — konsola pokazuje, którą nazwę ma ta maszyna.
+- **Eksplorator Windows → Sieć**: maszyna pojawia się jako urządzenie
+  „BPP — Bibliografia Publikacji Pracowników” (grupa *Inne urządzenia*) —
+  dwuklik otwiera BPP w przeglądarce — oraz jako komputer **BPP** z udziałem
+  `kopie`. W Windowsie musi być włączone *Odnajdowanie sieci* (sieć ustawiona
+  jako prywatna).
+- **macOS, Finder → Sieć**: komputer BPP z udziałem `kopie`.
+
+Gdy nazwa nie działa (sieć blokuje multicast, np. część sieci firmowych
+i Wi-Fi dla gości), użyj adresu IP z ekranu konsoli — działa zawsze.
+
+Ogłoszenia można wyłączyć (BPP zostaje pod adresem IP):
+
+```
+sudo bpp-ctl ogloszenia wylacz     # z powrotem: sudo bpp-ctl ogloszenia wlacz
+```
+
+## Kopie zapasowe
+
+Codziennie o 02:30 (a gdy maszyna była wtedy wyłączona — zaraz po jej
+uruchomieniu) maszyna robi kopię bazy danych BPP i plików wgranych do BPP do
+katalogu `/srv/bpp-kopie`. Zostaje **7 ostatnich kopii**. Ręcznie:
+`sudo bpp-ctl backup`.
+
+Każda kopia to dwa pliki: `bpp-RRRR-MM-DD_GGMMSS.dump` (baza, format
+`pg_dump -Fc`) i `bpp-RRRR-MM-DD_GGMMSS-media.tar.gz` (pliki).
+
+**Kopie leżą na dysku tej samej maszyny.** Chronią przed pomyłką w BPP, nie
+przed awarią dysku ani skasowaniem maszyny — kopiuj je regularnie poza
+maszynę. Najprościej z udziału sieciowego (tylko do odczytu):
+
+| | |
+|---|---|
+| Windows | `\\bpp.local\kopie` albo `\\<adres IP>\kopie` (Eksplorator → pasek adresu) |
+| macOS | Finder → *Idź → Połącz z serwerem…* → `smb://bpp.local/kopie` |
+| użytkownik | `bpp` |
+| hasło | na ekranie konsoli maszyny, albo `sudo bpp-ctl kopie-haslo` |
+
+Hasło do udziału jest losowane przy pierwszym uruchomieniu każdej kopii
+maszyny (nie ma go w obrazie) i jest inne niż hasło logowania do konsoli.
+**Widać je na ekranie konsoli maszyny** — każdy, kto widzi konsolę (np. okno
+VirtualBoxa), widzi hasło do kopii z danymi osobowymi. Nowe hasło:
+`sudo bpp-ctl kopie-haslo --nowe`. Gościnnego dostępu nie ma; udział działa
+tylko w sieci lokalnej (SMB2 i nowsze).
+
+### Odtwarzanie z kopii
+
+Na tej samej maszynie (zastępuje obecną bazę i pliki; najpierw sama robi
+kopię obecnego stanu — `przed-odtworzeniem-….dump`):
+
+```
+ls /srv/bpp-kopie
+sudo bpp-ctl restore bpp-2026-11-28_023000.dump --potwierdzam
+```
+
+Plik `-media.tar.gz` o tej samej nazwie, jeśli jest obok, jest odtwarzany
+razem z bazą. Kopie `przed-odtworzeniem-…` nie są kasowane automatycznie —
+usuń je ręcznie (`sudo rm /srv/bpp-kopie/przed-odtworzeniem-…`), gdy nie są
+już potrzebne. Kopię skopiowaną z innej maszyny wgraj najpierw do
+`/srv/bpp-kopie` (np. przez `scp` po włączeniu SSH) i podaj pełną ścieżkę.
+
+Na innym serwerze PostgreSQL (wersja 18 lub nowsza):
+`pg_restore --no-owner -d <pusta baza> bpp-….dump`.
 
 ## VMware i Proxmox
 
@@ -127,10 +201,15 @@ sudo bpp-ctl demo lem          # realistyczny | lem | wiedzmin
 | `sudo systemctl restart bpp` | ponowne uruchomienie BPP |
 | `sudo bpp-ctl diag \| less` | raport diagnostyczny — do zgłoszenia na support@iplweb.pl |
 | `sudo bpp-ctl ca-cert` | certyfikat lokalnego CA (PEM) |
+| `sudo bpp-ctl backup` | kopia zapasowa teraz (codziennie robi się sama o 02:30) |
+| `sudo bpp-ctl restore <plik.dump> --potwierdzam` | odtworzenie z kopii |
+| `sudo bpp-ctl kopie-haslo` | hasło do udziału `\\bpp.local\kopie` (`--nowe` — nowe hasło) |
+| `sudo bpp-ctl ogloszenia wylacz` | wyłącza ogłoszenia w sieci lokalnej (`bpp.local`, Sieć w Windows); `wlacz` — włącza |
 | `sudo systemctl enable --now ssh` | włącza SSH (domyślnie wyłączone) |
 
-Zmienił się adres IP maszyny? Uruchom ją ponownie (albo `sudo systemctl
-restart bpp`) — certyfikat i lista dozwolonych adresów odświeżą się same.
+Zmienił się adres IP maszyny albo jej nazwa `.local`? W ciągu ok. 2 minut
+certyfikat i lista dozwolonych adresów odświeżą się same (aplikacja
+uruchomi się wtedy ponownie).
 
 ## Jak to działa w środku
 
@@ -138,9 +217,24 @@ restart bpp`) — certyfikat i lista dozwolonych adresów odświeżą się same.
   w `/opt/bpp` (ten sam co w [bpp-wsl](https://github.com/iplweb/bpp-wsl)).
 - `bpp.service` przy każdym starcie uruchamia `/opt/bpp/bin/bpp-boot`. Przy
   pierwszym starcie danej kopii maszyny powstają **jej własne** hasło bazy,
-  `SECRET_KEY`, klucze SSH i lokalne CA — obraz nie zawiera żadnych sekretów.
+  `SECRET_KEY`, klucze SSH, lokalne CA i hasło do udziału z kopiami — obraz
+  nie zawiera żadnych sekretów. Lokalne CA podpisuje tylko `localhost`, nazwy
+  `.local` i adresy IP.
 - nginx: 443 (https), 8443 (to samo, dla NAT z przekierowaniem portu),
   80 (przekierowanie na https i certyfikat CA). HSTS wyłączony celowo.
+- Ogłoszenia w sieci lokalnej: Avahi (mDNS `bpp.local`, usługi DNS-SD
+  `_https._tcp`, `_http._tcp`, `_smb._tcp`; 5353/udp), `bpp-ssdp`
+  (`/opt/bpp/bin/bpp-ssdp`, urządzenie UPnP dla Eksploratora Windows;
+  1900/udp, opis urządzenia na 49494/tcp), `wsdd2` (WS-Discovery;
+  3702/udp i 3702/tcp). Samba (445/tcp): jeden udział `kopie`, tylko do
+  odczytu. Usługi słuchają tylko na interfejsach sieci lokalnej (nie na
+  mostkach Dockera); zapory w maszynie nie ma.
+- `bpp-backup.timer` (codziennie 02:30) → `bpp-ctl backup`;
+  `bpp-refresh.timer` (co 2 min) → `bpp-boot refresh`: nowy adres IP lub
+  nazwa `.local` → nowy certyfikat i lista dozwolonych adresów.
+- Identyfikatory tej kopii maszyny (hasło udziału, uuid urządzenia UPnP
+  i WS-Discovery, SID Samby) powstają przy jej pierwszym uruchomieniu
+  (`/var/lib/bpp`, `/var/lib/samba`).
 - Sprzęt w OVA to wspólny mianownik hipernadzorców: BIOS, dysk SCSI LSI Logic,
   karta Intel E1000, sieć mostkowa. Obraz bootuje też w trybie UEFI.
 - Ekran konsoli (logo, stan, adres) to plik `/etc/issue.d/50-bpp.issue`,
@@ -174,7 +268,9 @@ OVA powstaje z obrazu głównego przez `qemu-img convert`.
 
 Logo na ekranie konsoli (`appliance/opt/bpp/share/logo.ansi`) generuje
 `python3 build/make-logo.py > appliance/opt/bpp/share/logo.ansi` — ikona
-narysowana w skrypcie jako pixel art, 16 kolorów konsoli Linuksa.
+narysowana w skrypcie jako pixel art, 16 kolorów konsoli Linuksa. Ta sama
+ikona jako PNG dla urządzenia UPnP: `python3 build/make-logo.py --png 48 >
+appliance/opt/bpp/share/bpp-48.png` (i `--png 120`).
 
 Tag obrazów BPP (`RRRRMM.NNNN`, nie `latest`):
 

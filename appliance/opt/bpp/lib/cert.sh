@@ -7,8 +7,10 @@
 #
 # Klucz CA pozwala wystawic certyfikat zaufany wszedzie tam, gdzie zaimportowano CA, dlatego:
 #  - ca.key ma tryb 0600 i lezy poza katalogiem montowanym do kontenera nginx,
-#  - CA ma krytyczne nameConstraints: z nazw DNS tylko localhost (adresy IPv4 dowolne - lista hostow
-#    to adresy LAN, ktore sie zmieniaja), wiec nie da sie nim podpisac certyfikatu dla prawdziwej domeny.
+#  - CA ma krytyczne nameConstraints: z nazw DNS tylko localhost i nazwy w .local (mDNS, np. bpp.local;
+#    adresy IPv4 dowolne - lista hostow to adresy LAN, ktore sie zmieniaja), wiec nie da sie nim podpisac
+#    certyfikatu dla prawdziwej domeny. CA sprzed wersji z .local (bez tego wpisu) jest wymieniane, gdy
+#    lista hostow zawiera nazwe .local - przegladarki odrzucilyby certyfikat spoza nameConstraints.
 #
 # Wymogi Apple (macOS/iOS) wobec certyfikatow serwera TLS: waznosc <= 825 dni i EKU serverAuth;
 # bez tego Safari i inne przegladarki na urzadzeniach Apple w LAN moga odrzucic certyfikat bez
@@ -37,11 +39,17 @@ _CERT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=hosts.sh
 source "$_CERT_LIB_DIR/hosts.sh"
 
-# cert_ca_ensure <ca_dir> -> <ca_dir>/ca.pem (0644) i <ca_dir>/ca.key (0600).
-# Nic nie robi, gdy para istnieje, pasuje do siebie i CA nie wygasa w ciagu BPP_CERT_RENEW_BEFORE_DAYS dni.
+# cert_ca_permits_local <ca_dir> -> 0 when the CA's name constraints allow names under .local.
+cert_ca_permits_local() {
+  openssl x509 -in "$1/ca.pem" -noout -ext nameConstraints 2>/dev/null | grep -qx '[[:space:]]*DNS:local'
+}
+
+# cert_ca_ensure <ca_dir> [need_local] -> <ca_dir>/ca.pem (0644) i <ca_dir>/ca.key (0600).
+# Nic nie robi, gdy para istnieje, pasuje do siebie i CA nie wygasa w ciagu BPP_CERT_RENEW_BEFORE_DAYS dni
+# (a z need_local=1 - gdy CA dopuszcza nazwy .local).
 cert_ca_ensure() {
-  local dir="$1" tmp rc
-  if [ -f "$dir/ca.key" ] &&
+  local dir="$1" need_local="${2:-0}" tmp rc
+  if [ -f "$dir/ca.key" ] && { [ "$need_local" != 1 ] || cert_ca_permits_local "$dir"; } &&
     openssl x509 -in "$dir/ca.pem" -noout -checkend "$((BPP_CERT_RENEW_BEFORE_DAYS * 86400))" >/dev/null 2>&1 &&
     [ "$(openssl x509 -in "$dir/ca.pem" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$dir/ca.key" -pubout 2>/dev/null)" ]; then
     return 0
@@ -59,7 +67,7 @@ basicConstraints = critical, CA:TRUE, pathlen:0
 keyUsage = critical, keyCertSign, cRLSign
 extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
-nameConstraints = critical, permitted;DNS:localhost, permitted;IP:0.0.0.0/0.0.0.0
+nameConstraints = critical, permitted;DNS:localhost, permitted;DNS:local, permitted;IP:0.0.0.0/0.0.0.0
 EOF
   if ! (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes -days "$BPP_CA_DAYS" -config "$tmp/ca.cnf" \
     -subj "$BPP_CA_SUBJECT" -keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>/dev/null); then
@@ -77,19 +85,23 @@ EOF
 # z <ca_dir> (tworzone w razie potrzeby). Klucz serwera jest czytelny dla nginx w kontenerze
 # (instancja testowa); klucz CA nie.
 cert_generate() {
-  local csv="$1" dir="$2" ca_dir="${3:-}" h san="DNS:localhost,IP:127.0.0.1" tmp rc
+  local csv="$1" dir="$2" ca_dir="${3:-}" h san="DNS:localhost,IP:127.0.0.1" tmp rc need_local=0
   local -a items
   hosts_validate "$csv" || return 1
   [ -n "$ca_dir" ] || return 1
-  cert_ca_ensure "$ca_dir" || return 1
-  mkdir -p "$dir" || return 1
   IFS=, read -ra items <<<"$csv"
   for h in "${items[@]}"; do
     case "$h" in
       localhost | 127.0.0.1) ;; # juz w SAN
+      *.local)
+        san+=",DNS:$h"
+        need_local=1
+        ;;
       *) san+=",IP:$h" ;;
     esac
   done
+  cert_ca_ensure "$ca_dir" "$need_local" || return 1
+  mkdir -p "$dir" || return 1
   tmp="$(mktemp -d)" || return 1
   cat >"$tmp/leaf.cnf" <<EOF
 [req]
