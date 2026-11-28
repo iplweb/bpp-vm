@@ -56,10 +56,12 @@ dla procesorów x64.
    danych). Postęp i adres BPP widać na ekranie konsoli maszyny:
 
    ```
-   BPP - Bibliografia Publikacji Pracowników (maszyna wirtualna do TESTÓW)
-   Stan:    BPP działa
+   Stan:    ● BPP działa
    Adres:   https://192.168.1.57/
    ```
+
+   Pod logo BPP: stan (zielony — działa, żółty — trwa uruchamianie,
+   czerwony — błąd) i adres, pod którym BPP jest dostępne.
 3. Otwórz ten adres w przeglądarce. Ostrzeżenie o certyfikacie jest normalne
    (certyfikat wystawia maszyna) — **Zaawansowane → Przejdź do…**, albo
    zaimportuj certyfikat CA z `http://<adres>/bpp-ca.crt` jako zaufany urząd.
@@ -141,6 +143,8 @@ restart bpp`) — certyfikat i lista dozwolonych adresów odświeżą się same.
   80 (przekierowanie na https i certyfikat CA). HSTS wyłączony celowo.
 - Sprzęt w OVA to wspólny mianownik hipernadzorców: BIOS, dysk SCSI LSI Logic,
   karta Intel E1000, sieć mostkowa. Obraz bootuje też w trybie UEFI.
+- Ekran konsoli (logo, stan, adres) to plik `/etc/issue.d/50-bpp.issue`,
+  który `bpp-boot` przepisuje przy każdej zmianie stanu.
 
 ---
 
@@ -167,6 +171,10 @@ instaluje Dockera, pobiera obrazy BPP, sprząta wszystko, co specyficzne dla
 maszyny, i wyłącza VM. Logi: `dist/work/provision.log` (provisioning)
 i `dist/work/console.log` (konsola systemu).
 OVA powstaje z obrazu głównego przez `qemu-img convert`.
+
+Logo na ekranie konsoli (`appliance/opt/bpp/share/logo.ansi`) generuje
+`python3 build/make-logo.py > appliance/opt/bpp/share/logo.ansi` — ikona
+narysowana w skrypcie jako pixel art, 16 kolorów konsoli Linuksa.
 
 Tag obrazów BPP (`RRRRMM.NNNN`, nie `latest`):
 

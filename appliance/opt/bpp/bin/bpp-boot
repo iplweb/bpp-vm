@@ -5,7 +5,8 @@
 #  - later boots: `bpp-ctl start`.
 # The host list given to bpp-ctl is localhost plus every IPv4 address of the machine, so the certificate
 # and Django's allowed hosts match the address the console shows. The progress of bpp-ctl (JSON lines)
-# is shown on the console login screen (/etc/issue.d/50-bpp.issue) and goes to the journal.
+# is shown on the console login screen (/etc/issue.d/50-bpp.issue, with the logo from share/logo.ansi)
+# and goes to the journal.
 set -Eeuo pipefail
 
 BPP_HOME="${BPP_HOME:-/opt/bpp}"
@@ -18,31 +19,55 @@ log() { echo "bpp-boot: $*" >&2; }
 # which may as well be a docker bridge.
 ADDR=""
 
-# issue <state line> - rewrites the BPP part of the console login screen and makes agetty redraw it.
+# Colours of the console screen: SGR codes of the 16 colours of the Linux VT (no 256/truecolor - the VT
+# console of a hypervisor shows only those). E is a literal ESC byte: agetty copies it to the terminal as is,
+# while backslashes in issue files are agetty escapes.
+E=$'\e'
+RST="$E[0m" DIM="$E[90m" URL="$E[1;97m" LINK="$E[96m" TITLE="$E[33m" WARN="$E[91m"
+LOGO="$BPP_HOME/share/logo.ansi"
+
+# issue <ok|busy|error> <message> [hint] - rewrites the BPP part of the console login screen (logo, state,
+# address) and makes agetty redraw it. The screen is cleared first, so redraws do not pile up.
 issue() {
-  local tmp url ca
+  local kind="$1" msg="${2//\\//}" hint="${3:-}" tmp url ca color version tag prefix part
+  case "$kind" in
+    ok) color="$E[92m" ;;    # bright green
+    error) color="$E[91m" ;; # bright red
+    *) color="$E[93m" ;;     # bright yellow: starting / in progress
+  esac
   if [ -n "$ADDR" ]; then
-    url="https://$ADDR/"
-    ca="http://$ADDR/bpp-ca.crt"
+    url="${URL}https://$ADDR/$RST"
+    ca="${LINK}http://$ADDR/bpp-ca.crt$RST"
   else
-    url="(brak adresu IP - sprawdź ustawienia sieci maszyny)"
-    ca="sudo bpp-ctl ca-cert"
+    url="${WARN}(brak adresu IP - sprawdź ustawienia sieci maszyny)$RST"
+    ca="${LINK}sudo bpp-ctl ca-cert$RST"
   fi
+  version="$(cat "$BPP_HOME/version" 2>/dev/null)" || version="?"
+  tag="$(cat "$BPP_HOME/image-tag" 2>/dev/null)" || tag="?"
   mkdir -p "${ISSUE%/*}"
   tmp="$(mktemp "$ISSUE.XXXXXX")"
-  cat >"$tmp" <<ISSUE_EOF
-
-  BPP - Bibliografia Publikacji Pracowników (maszyna wirtualna do TESTÓW)
-
-  Stan:    $1
-  Adres:   $url
-           (sieć NAT w VirtualBox z przekierowaniem portu: https://localhost:8443/)
-  Certyfikat lokalnego CA: $ca
-
-  Logowanie do konsoli: użytkownik bpp, hasło bpp (system każe je zmienić).
-  Więcej: https://github.com/iplweb/bpp-vm
-
-ISSUE_EOF
+  {
+    printf '%s' "$E[H$E[2J$E[3J"
+    echo
+    if [ -r "$LOGO" ]; then cat "$LOGO"; else echo "  ${TITLE}BPP - Bibliografia Publikacji Pracowników$RST"; fi
+    echo "                         maszyna wirtualna do ${WARN}TESTÓW$RST"
+    echo "                         ${DIM}wersja $version, BPP $tag$RST"
+    echo
+    # long progress messages wrap at a space, aligned under the first line (fits 80 columns)
+    prefix="  Stan:    $color● "
+    while IFS= read -r part; do
+      echo "$prefix$part$RST"
+      prefix="             $color"
+    done < <(fold -s -w 66 <<<"$msg")
+    [ -z "$hint" ] || echo "           $hint"
+    echo "  Adres:   $url"
+    echo "           ${DIM}(NAT w VirtualBox z przekierowaniem portu: https://localhost:8443/)$RST"
+    echo "  Certyfikat lokalnego CA: $ca"
+    echo
+    echo "  Logowanie do konsoli: użytkownik ${URL}bpp$RST, hasło ${URL}bpp$RST (system każe je zmienić)."
+    echo "  Więcej: https://github.com/iplweb/bpp-vm"
+    echo
+  } >"$tmp"
   chmod 0644 "$tmp"
   mv -f "$tmp" "$ISSUE"
   agetty --reload 2>/dev/null || true # no agetty running yet - it reads the file when it starts
@@ -92,12 +117,15 @@ grow_root() {
 
 # run_ctl <args...> - runs bpp-ctl, shows each progress message on the console; returns bpp-ctl's exit code.
 run_ctl() {
-  local line msg rc
+  local line msg step kind rc
   set +e
   "$CTL" "$@" | while IFS= read -r line; do
     echo "$line"
     msg="$(jq -r '.message // empty' <<<"$line" 2>/dev/null)"
-    [ -z "$msg" ] || issue "$msg"
+    step="$(jq -r '.step // empty' <<<"$line" 2>/dev/null)"
+    # "BPP działa" (green) comes from main() once bpp-ctl exits 0, until then everything is in progress
+    if [ "$step" = error ]; then kind=error; else kind=busy; fi
+    [ -z "$msg" ] || issue "$kind" "$msg"
   done
   rc="${PIPESTATUS[0]}"
   set -e
@@ -106,23 +134,23 @@ run_ctl() {
 
 main() {
   local hosts rc=0
-  issue "uruchamianie systemu..."
+  issue busy "uruchamianie systemu..."
   grow_root || log "Nie udało się sprawdzić rozmiaru partycji głównej"
   wait_for_address
   hosts="$(host_list)"
   log "Hosty: $hosts"
   ADDR="$(cut -d, -f2 <<<"$hosts,")"
   if [ ! -f "$BPP_HOME/state/.env" ]; then
-    issue "pierwszy start - przygotowanie maszyny"
+    issue busy "pierwszy start - przygotowanie maszyny"
     first_boot_system
     run_ctl init --hosts "$hosts" || rc=$?
   else
     run_ctl start --hosts "$hosts" || rc=$?
   fi
   if [ "$rc" -eq 0 ]; then
-    issue "BPP działa"
+    issue ok "BPP działa"
   else
-    issue "BŁĄD uruchamiania BPP - zaloguj się i wpisz: sudo bpp-ctl diag | less"
+    issue error "BŁĄD uruchamiania BPP" "Zaloguj się i wpisz: ${URL}sudo bpp-ctl diag | less$RST"
   fi
   return "$rc"
 }

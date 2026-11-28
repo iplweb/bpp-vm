@@ -91,8 +91,9 @@ if [ -f /etc/default/grub ]; then
   sed -i -E 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyS0,115200 console=tty0 quiet loglevel=3"/' /etc/default/grub
   update-grub
 fi
-# Latin-2 console font: Polish letters on the status screen
-sed -i -E 's/^CODESET=.*/CODESET="Lat2"/; s/^FONTFACE=.*/FONTFACE="Terminus"/; s/^FONTSIZE=.*/FONTSIZE="8x16"/' \
+# Console font: Terminus 8x16 with Polish letters AND the half blocks (U+2580, U+2584) of the logo on the
+# status screen - the "Vietnamese" set of console-setup has both (Lat2 and Uni2 lack the half blocks)
+sed -i -E 's/^CODESET=.*/CODESET="Vietnamese"/; s/^FONTFACE=.*/FONTFACE="Terminus"/; s/^FONTSIZE=.*/FONTSIZE="8x16"/' \
   /etc/default/console-setup
 echo 'kernel.printk = 3 4 1 3' >/etc/sysctl.d/20-bpp-quiet-console.conf
 # tty1 shows only the current status: clear the screen before each login prompt (Debian's default keeps it)
