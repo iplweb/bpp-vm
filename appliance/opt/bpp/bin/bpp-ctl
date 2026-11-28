@@ -2,7 +2,7 @@
 # bpp-ctl - sterowanie stosem BPP w maszynie wirtualnej (uruchamia go bpp.service przez bpp-boot):
 #   sudo bpp-ctl <polecenie>
 # stdout: wylacznie linie JSON (emit) - wyjatki: `status` (jedna linia JSON), `logs`, `diag`,
-# `compose` (zwykly tekst) i `ca-cert` (PEM). Logi dla ludzi i wyjscie dockera ida na stderr.
+# `compose`, `kopie-haslo`, `ogloszenia` (zwykly tekst) i `ca-cert` (PEM). Logi dla ludzi i wyjscie dockera ida na stderr.
 # Kod wyjscia != 0 <=> ostatnie zdarzenie to "error".
 set -Eeuo pipefail
 
@@ -19,6 +19,8 @@ source "$_CTL_LIB/cert.sh"
 source "$_CTL_LIB/state.sh"
 # shellcheck source-path=SCRIPTDIR/../lib source=pull.sh
 source "$_CTL_LIB/pull.sh"
+# shellcheck source-path=SCRIPTDIR/../lib source=lan.sh
+source "$_CTL_LIB/lan.sh"
 
 export LC_NUMERIC=C
 
@@ -381,12 +383,202 @@ cmd_diag() {
   return 0
 }
 
+# ----- kopie zapasowe -----
+# backup: pg_dump (format custom) bazy BPP z kontenera dbserver + archiwum wolumenu media (pliki wgrane do
+# BPP) do $BPP_BACKUP_DIR (lib/lan.sh: /srv/bpp-kopie, udzial Samby \\<maszyna>\kopie tylko do odczytu):
+#   bpp-RRRR-MM-DD_GGMMSS.dump, bpp-RRRR-MM-DD_GGMMSS-media.tar.gz
+# Zostaje BPP_BACKUP_KEEP (domyslnie 7) najnowszych kopii. Uruchamia go codziennie bpp-backup.timer.
+BPP_BACKUP_KEEP="${BPP_BACKUP_KEEP:-7}"
+BACKUP_LOCK=/run/lock/bpp-backup.lock
+
+# _backup_wait_db - czeka (do BPP_BACKUP_DB_WAIT s, domyslnie 600) na zdrowy dbserver: timer z Persistent=true
+# moze wystartowac kopie zaraz po uruchomieniu maszyny, gdy baza jeszcze wstaje.
+_backup_wait_db() {
+  local deadline=$((SECONDS + ${BPP_BACKUP_DB_WAIT:-600}))
+  until [ "$(service_health dbserver)" = healthy ]; do
+    ((SECONDS < deadline)) || fail "Baza danych (dbserver) nie działa - nie można zrobić kopii zapasowej"
+    sleep 5
+  done
+}
+
+# _media_run <command...> - a command in a throwaway container of the dbserver image (it is on the machine for
+# sure and has tar), without network, with the media volume at /mediaroot. Works whether or not the
+# application runs.
+_media_run() {
+  local image volume
+  image="$(docker inspect --format '{{.Config.Image}}' "$(bpp_compose ps -q dbserver)")" || return 1
+  volume="$(docker volume ls -q --filter label=com.docker.compose.project=bpp \
+    --filter label=com.docker.compose.volume=media)" || return 1
+  [ -n "$image" ] && [ -n "$volume" ] || return 1
+  docker run --rm -i --network none -v "$volume:/mediaroot" --entrypoint "$1" "$image" "${@:2}"
+}
+
+# backup_make [prefix] - jedna kopia; ustawia BACKUP_FILE (sciezka .dump).
+backup_make() {
+  local prefix="${1:-bpp}" ts dir="${BPP_BACKUP_DIR:?}" group="" dump media
+  ts="$(date +%Y-%m-%d_%H%M%S)"
+  dump="$dir/$prefix-$ts.dump"
+  media="$dir/$prefix-$ts-media.tar.gz"
+  if getent group "$SHARE_USER" >/dev/null; then group="$SHARE_USER"; fi
+  if [ -n "$group" ]; then
+    install -d -m 2750 -o root -g "$group" "$dir" || fail "Nie udało się utworzyć katalogu $dir"
+  else
+    install -d -m 0750 -o root "$dir" || fail "Nie udało się utworzyć katalogu $dir"
+  fi
+  # leftovers of an interrupted backup (the lock rules out one in progress); dot files are hidden on the share
+  find "$dir" -maxdepth 1 -type f -name '.*.part' -delete
+  emit backup null "Kopia bazy danych: $dump"
+  # shellcheck disable=SC2016 # expanded inside the container
+  if ! (umask 027 && bpp_compose exec -T dbserver sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    >"$dir/.$prefix-$ts.dump.part"); then
+    fail "pg_dump nie powiódł się"
+  fi
+  bpp_compose exec -T dbserver pg_restore --list <"$dir/.$prefix-$ts.dump.part" >/dev/null ||
+    fail "Kopia bazy jest nieczytelna (pg_restore --list)"
+  emit backup null "Kopia plików (media): $media"
+  if ! (umask 027 && _media_run tar -C /mediaroot -czf - . >"$dir/.$prefix-$ts-media.tar.gz.part"); then
+    fail "Nie udało się zarchiwizować plików (wolumen media)"
+  fi
+  if [ -n "$group" ]; then chgrp "$group" "$dir/.$prefix-$ts.dump.part" "$dir/.$prefix-$ts-media.tar.gz.part"; fi
+  chmod 0640 "$dir/.$prefix-$ts.dump.part" "$dir/.$prefix-$ts-media.tar.gz.part"
+  mv -f "$dir/.$prefix-$ts-media.tar.gz.part" "$media"
+  mv -f "$dir/.$prefix-$ts.dump.part" "$dump"
+  BACKUP_FILE="$dump"
+}
+
+# backup_prune - keeps the BPP_BACKUP_KEEP newest bpp-*.dump (names sort by time) with their media archives.
+# The safety copies made by restore (przed-odtworzeniem-*) are not counted and not removed.
+backup_prune() {
+  local dir="${BPP_BACKUP_DIR:?}" name n=0
+  while IFS= read -r name; do
+    n=$((n + 1))
+    ((n > BPP_BACKUP_KEEP)) || continue
+    find "$dir" -maxdepth 1 -type f \( -name "$name" -o -name "${name%.dump}-media.tar.gz" \) -delete
+    echo "Usunięto starą kopię: $name" >&2
+  done < <(find "$dir" -maxdepth 1 -type f -name 'bpp-*.dump' -printf '%f\n' | sort -r)
+}
+
+_backup_lock() {
+  exec 8>"$BACKUP_LOCK"
+  flock -n 8 || fail "Trwa inna kopia zapasowa lub odtwarzanie"
+}
+
+cmd_backup() {
+  [ "$#" -eq 0 ] || fail "Użycie: bpp-ctl backup"
+  [ -f "$BPP_HOME/state/.env" ] || fail "BPP nie jest jeszcze zainstalowane (brak state/.env)"
+  _backup_lock
+  wait_docker event
+  _backup_wait_db
+  backup_make
+  backup_prune
+  emit ready 1 "Kopia zapasowa zapisana: $BACKUP_FILE"
+}
+
+# restore <plik.dump> --potwierdzam - zastepuje baze BPP kopia (i pliki media, gdy obok lezy
+# <plik>-media.tar.gz). Najpierw robi kopie biezacego stanu (przed-odtworzeniem-*.dump), potem: stop
+# aplikacji, nowa pusta baza, pg_restore, pliki, start.
+cmd_restore() {
+  local file="" confirmed=0 media
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --potwierdzam) confirmed=1 ;;
+      -*) fail "Nieznany argument: $1" ;;
+      *)
+        [ -z "$file" ] || fail "Użycie: bpp-ctl restore <plik.dump> --potwierdzam"
+        file="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$file" ] || fail "Użycie: bpp-ctl restore <plik.dump> --potwierdzam (kopie: ls $BPP_BACKUP_DIR)"
+  if [ ! -f "$file" ] && [ -f "$BPP_BACKUP_DIR/$file" ]; then file="$BPP_BACKUP_DIR/$file"; fi
+  [ -f "$file" ] || fail "Nie ma pliku $file"
+  [ "$confirmed" = 1 ] ||
+    fail "Odtworzenie ZASTĄPI obecną bazę BPP zawartością $file (wcześniej zrobi kopię obecnej). Aby kontynuować, dodaj --potwierdzam"
+  [ -f "$BPP_HOME/state/.env" ] || fail "BPP nie jest jeszcze zainstalowane (brak state/.env)"
+  media="${file%.dump}-media.tar.gz"
+  _backup_lock
+  wait_docker event
+  _backup_wait_db
+  bpp_compose exec -T dbserver pg_restore --list <"$file" >/dev/null || fail "Plik $file nie jest kopią bazy BPP (pg_restore --list)"
+  emit restore null "Kopia obecnego stanu przed odtworzeniem"
+  backup_make przed-odtworzeniem
+  emit restore null "Zatrzymywanie aplikacji"
+  bpp_compose stop appserver workerserver celerybeat denorm-queue >&2 || fail "Nie udało się zatrzymać aplikacji"
+  emit restore null "Odtwarzanie bazy danych z $file"
+  # shellcheck disable=SC2016 # expanded inside the container
+  bpp_compose exec -T dbserver sh -c 'dropdb -U "$POSTGRES_USER" --force "$POSTGRES_DB" &&
+    createdb -U "$POSTGRES_USER" "$POSTGRES_DB"' >&2 ||
+    fail "Nie udało się utworzyć pustej bazy. Poprzedni stan: sudo bpp-ctl restore $BACKUP_FILE --potwierdzam"
+  # Through SQL text and psql rather than pg_restore -d: pg_restore empties search_path, and BPP's triggers
+  # compare hstore columns in their WHEN clauses - with an empty search_path PostgreSQL does not find the
+  # hstore = operator and the restore stops. Without that line the default search_path (public) applies.
+  # shellcheck disable=SC2016
+  bpp_compose exec -T dbserver bash -o pipefail -c 'pg_restore --no-owner -f - |
+    sed "/^SELECT pg_catalog.set_config(.search_path., .., false);\$/d" |
+    psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null' <"$file" >&2 ||
+    fail "Odtwarzanie bazy nie powiodło się. Poprzedni stan: sudo bpp-ctl restore $BACKUP_FILE --potwierdzam"
+  if [ -f "$media" ]; then
+    emit restore null "Odtwarzanie plików (media) z $media"
+    _media_run sh -c 'find /mediaroot -mindepth 1 -delete && tar -C /mediaroot -xzf -' <"$media" >&2 ||
+      fail "Nie udało się odtworzyć plików z $media. Poprzedni stan: sudo bpp-ctl restore $BACKUP_FILE --potwierdzam"
+  fi
+  cmd_start
+}
+
+# kopie-haslo [--nowe] - haslo do udzialu z kopiami zapasowymi (\\<maszyna>\kopie, uzytkownik bpp);
+# --nowe losuje nowe (stare przestaje dzialac).
+cmd_kopie-haslo() {
+  case "${1:-}" in
+    "") ;;
+    --nowe)
+      share_setup new || fail "Nie udało się ustawić nowego hasła"
+      # the console screen shows the password: redraw it
+      "$BPP_HOME/bin/bpp-boot" redraw >&2 || echo "Nie udało się odświeżyć ekranu konsoli." >&2
+      ;;
+    *) fail "Użycie: bpp-ctl kopie-haslo [--nowe]" ;;
+  esac
+  [ -s "$SHARE_PASSWORD_FILE" ] || share_setup || fail "Nie udało się przygotować udziału z kopiami zapasowymi"
+  echo "Udział:     \\\\<adres maszyny>\\$SHARE_NAME (tylko do odczytu), np. \\\\bpp.local\\$SHARE_NAME"
+  echo "Użytkownik: $SHARE_USER"
+  echo "Hasło:      $(share_password)"
+}
+
+# ogloszenia wlacz|wylacz|stan - ogloszenia maszyny w sieci lokalnej: mDNS (bpp.local, Avahi), SSDP/UPnP
+# (Eksplorator Windows -> Siec, bpp-ssdp), WS-Discovery (wsdd2). Po zmianie odswieza liste hostow BPP
+# (nazwa .local w certyfikacie), co restartuje aplikacje.
+cmd_ogloszenia() {
+  local unit
+  # shellcheck disable=SC2086 # a list of units
+  case "${1:-}" in
+    wlacz)
+      systemctl enable --now $ANNOUNCE_UNITS >&2 || fail "Nie udało się włączyć ogłoszeń"
+      echo "Ogłoszenia w sieci lokalnej włączone (bpp.local, Sieć w Eksploratorze Windows)."
+      ;;
+    wylacz)
+      systemctl disable --now $ANNOUNCE_UNITS >&2 || fail "Nie udało się wyłączyć ogłoszeń"
+      echo "Ogłoszenia w sieci lokalnej wyłączone - BPP dostępne pod adresem IP."
+      ;;
+    stan) ;;
+    *) fail "Użycie: bpp-ctl ogloszenia wlacz|wylacz|stan" ;;
+  esac
+  for unit in $ANNOUNCE_UNITS; do
+    printf '  %-24s %s\n' "$unit" "$(systemctl is-enabled "$unit" 2>/dev/null || true), $(systemctl is-active "$unit" 2>/dev/null || true)"
+  done
+  if [ "$1" != stan ]; then
+    echo "Odświeżanie adresów BPP (może zrestartować aplikację)..."
+    "$BPP_HOME/bin/bpp-boot" refresh >&2 || echo "Odświeżanie nie powiodło się - zrobi to sam bpp-refresh.timer." >&2
+  fi
+}
+
 main() {
   local cmd="${1:-}"
   [ "$#" -eq 0 ] || shift
   case "$cmd" in
-    init | start | stop | status | logs | diag | compose | ca-cert | demo) "cmd_$cmd" "$@" ;;
-    *) fail "Nieznane polecenie: '${cmd}' (init|start|stop|status|logs|diag|compose|ca-cert|demo)" ;;
+    init | start | stop | status | logs | diag | compose | ca-cert | demo | backup | restore | kopie-haslo | ogloszenia)
+      "cmd_$cmd" "$@"
+      ;;
+    *) fail "Nieznane polecenie: '${cmd}' (init|start|stop|status|logs|diag|compose|ca-cert|demo|backup|restore|kopie-haslo|ogloszenia)" ;;
   esac
 }
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=BPP - odświeżenie adresów (nowy adres IP, zmiana nazwy .local)
+Documentation=https://github.com/iplweb/bpp-vm
+ConditionPathExists=/opt/bpp/state/.env
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bpp/bin/bpp-boot refresh

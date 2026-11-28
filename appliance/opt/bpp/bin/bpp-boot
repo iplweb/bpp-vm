@@ -3,21 +3,32 @@
 #  - first boot: per-machine setup (SSH host keys, swap file, root partition grown to the disk size),
 #    then `bpp-ctl init` - fresh database password, SECRET_KEY and local CA for THIS machine,
 #  - later boots: `bpp-ctl start`.
-# The host list given to bpp-ctl is localhost plus every IPv4 address of the machine, so the certificate
-# and Django's allowed hosts match the address the console shows. The progress of bpp-ctl (JSON lines)
-# is shown on the console login screen (/etc/issue.d/50-bpp.issue, with the logo from share/logo.ansi)
-# and goes to the journal.
+# Every boot also points Avahi, Samba and wsdd2 at the LAN interfaces (not docker bridges) and sets up the
+# backups share (directory, per-machine password, Samba user).
+# The host list given to bpp-ctl is localhost, every IPv4 address of the machine and its mDNS name
+# (bpp.local, or bpp-2.local... when the name is taken in the LAN), so the certificate and Django's allowed
+# hosts match the addresses the console shows. The progress of bpp-ctl (JSON lines) is shown on the console
+# login screen (/etc/issue.d/50-bpp.issue, with the logo from share/logo.ansi) and goes to the journal.
+#
+# `bpp-boot redraw` draws the screen again (a new share password).
+# `bpp-boot refresh` (bpp-refresh.timer, every 2 minutes): when the host list changed since BPP started
+# (a new address from DHCP, Avahi renamed the machine after a name conflict, announcements switched on or
+# off) runs `bpp-ctl start` with the new list - new certificate, allowed hosts - and redraws the screen.
 set -Eeuo pipefail
 
 BPP_HOME="${BPP_HOME:-/opt/bpp}"
 ISSUE=/etc/issue.d/50-bpp.issue
 CTL="$BPP_HOME/bin/bpp-ctl"
+LOCK=/run/bpp-boot.lock
+# shellcheck source-path=SCRIPTDIR/../lib source=lan.sh
+source "$BPP_HOME/lib/lan.sh"
 
 log() { echo "bpp-boot: $*" >&2; }
 
-# The machine's address shown on the console. Not agetty's \4: that takes the first interface that is up,
-# which may as well be a docker bridge.
+# The machine's address and mDNS name shown on the console. Not agetty's \4: that takes the first interface
+# that is up, which may as well be a docker bridge.
 ADDR=""
+MDNS=""
 
 # Colours of the console screen: SGR codes of the 16 colours of the Linux VT (no 256/truecolor - the VT
 # console of a hypervisor shows only those). E is a literal ESC byte: agetty copies it to the terminal as is,
@@ -27,17 +38,28 @@ RST="$E[0m" DIM="$E[90m" URL="$E[1;97m" LINK="$E[96m" TITLE="$E[33m" WARN="$E[91
 LOGO="$BPP_HOME/share/logo.ansi"
 
 # issue <ok|busy|error> <message> [hint] - rewrites the BPP part of the console login screen (logo, state,
-# address) and makes agetty redraw it. The screen is cleared first, so redraws do not pile up.
+# addresses, backups share) and makes agetty redraw it. The screen is cleared first, so redraws do not pile
+# up. It must fit the 80x25 console with the login prompt: 21 rows plus the prompt, one more for a hint or a
+# wrapped progress message.
 issue() {
-  local kind="$1" msg="${2//\\//}" hint="${3:-}" tmp url ca color version tag prefix part
+  local kind="$1" msg="${2//\\//}" hint="${3:-}" tmp url ca color version tag prefix part share pw host
+  share=""
   case "$kind" in
     ok) color="$E[92m" ;;    # bright green
     error) color="$E[91m" ;; # bright red
     *) color="$E[93m" ;;     # bright yellow: starting / in progress
   esac
-  if [ -n "$ADDR" ]; then
-    url="${URL}https://$ADDR/$RST"
-    ca="${LINK}http://$ADDR/bpp-ca.crt$RST"
+  host="${MDNS:-$ADDR}"
+  if [ -n "$MDNS" ] && [ -n "$ADDR" ]; then
+    url="${URL}https://$MDNS/$RST  ${DIM}lub$RST  ${URL}https://$ADDR/$RST"
+  elif [ -n "$host" ]; then
+    url="${URL}https://$host/$RST"
+  fi
+  if [ -n "$host" ]; then
+    ca="${LINK}http://$host/bpp-ca.crt$RST"
+    # agetty takes a backslash as the start of an escape: \\ in the file shows as one \
+    share="${URL}\\\\\\\\$host\\\\$SHARE_NAME$RST"
+    [ -z "$MDNS" ] || [ -z "$ADDR" ] || share+="  ${DIM}lub \\\\\\\\$ADDR\\\\$SHARE_NAME$RST"
   else
     url="${WARN}(brak adresu IP - sprawdź ustawienia sieci maszyny)$RST"
     ca="${LINK}sudo bpp-ctl ca-cert$RST"
@@ -46,11 +68,11 @@ issue() {
   tag="$(cat "$BPP_HOME/image-tag" 2>/dev/null)" || tag="?"
   mkdir -p "${ISSUE%/*}"
   tmp="$(mktemp "$ISSUE.XXXXXX")"
+  pw="$(share_password)"
   {
     printf '%s' "$E[H$E[2J$E[3J"
-    echo
+    # the logo carries "maszyna wirtualna do TESTÓW" on its last row
     if [ -r "$LOGO" ]; then cat "$LOGO"; else echo "  ${TITLE}BPP - Bibliografia Publikacji Pracowników$RST"; fi
-    echo "                         maszyna wirtualna do ${WARN}TESTÓW$RST"
     echo "                         ${DIM}wersja $version, BPP $tag$RST"
     echo
     # long progress messages wrap at a space, aligned under the first line (fits 80 columns)
@@ -62,7 +84,11 @@ issue() {
     [ -z "$hint" ] || echo "           $hint"
     echo "  Adres:   $url"
     echo "           ${DIM}(NAT w VirtualBox z przekierowaniem portu: https://localhost:8443/)$RST"
-    echo "  Certyfikat lokalnego CA: $ca"
+    echo "  Certyfikat CA: $ca"
+    if [ -n "$share" ] && [ -n "$pw" ]; then
+      echo "  Kopie zapasowe: $share"
+      echo "                  użytkownik ${URL}$SHARE_USER$RST, hasło ${URL}$pw$RST"
+    fi
     echo
     echo "  Logowanie do konsoli: użytkownik ${URL}bpp$RST, hasło ${URL}bpp$RST (system każe je zmienić)."
     echo "  Więcej: https://github.com/iplweb/bpp-vm"
@@ -73,22 +99,66 @@ issue() {
   agetty --reload 2>/dev/null || true # no agetty running yet - it reads the file when it starts
 }
 
-# host_list - "localhost,<IPv4>,..." from the global IPv4 addresses of the machine (docker bridges excluded).
+# addresses - sets ADDR (the first LAN IPv4 address) and MDNS (the .local name, empty when Avahi is off).
+# Returns 2 when Avahi runs but has no settled name yet (still probing / name conflict) after wait_s.
+addresses() {
+  local rc=0
+  ADDR="$(lan_ipv4s | cut -d, -f1)"
+  MDNS="$(mdns_name "${1:-15}")" || rc=$?
+  [ "$rc" -ne 1 ] || rc=0 # announcements switched off: no .local name, that is fine
+  return "$rc"
+}
+
+# host_list - "localhost,<IPv4>,...[,<name>.local]" from ADDR/MDNS's sources (docker bridges excluded).
 host_list() {
   local ips
-  ips="$(ip -4 -o addr show scope global 2>/dev/null |
-    awk '$2 !~ /^(docker|br-|veth)/ { split($4, a, "/"); print a[1] }' | sort -u | paste -sd, -)"
-  echo "localhost${ips:+,$ips}"
+  ips="$(lan_ipv4s)"
+  echo "localhost${ips:+,$ips}${MDNS:+,$MDNS}"
 }
 
 # wait_for_address - DHCP can take a moment after network-online; up to 30 s for the first IPv4 address.
 wait_for_address() {
   local i
   for i in $(seq 1 30); do
-    [ "$(host_list)" != localhost ] && return 0
+    [ -n "$(lan_ipv4s)" ] && return 0
     sleep 1
   done
   log "Brak adresu IPv4 po 30 s - BPP będzie dostępne tylko jako localhost."
+}
+
+# _replace_file <path> <content> - writes the file only when its content differs; returns 0 when it changed.
+_replace_file() {
+  local path="$1" content="$2"
+  [ "$(cat "$path" 2>/dev/null)" != "$content" ] || return 1
+  printf '%s\n' "$content" >"$path.tmp" && mv -f "$path.tmp" "$path"
+}
+
+# configure_lan_services - Avahi, Samba and wsdd2 only on the LAN interfaces (not on docker bridges); a service
+# is restarted only when its setting changed, and only if it runs (try-restart: switched-off announcements
+# stay off).
+configure_lan_services() {
+  local ifaces conf params
+  ifaces="$(lan_ifaces | paste -sd' ' -)"
+  [ -n "$ifaces" ] || return 0
+  install -d -m 0755 "$BPP_VAR"
+  conf=/etc/avahi/avahi-daemon.conf
+  if [ -f "$conf" ] && ! grep -qx "allow-interfaces=${ifaces// /,}" "$conf"; then
+    sed -i -E "s/^#?[[:space:]]*allow-interfaces=.*/allow-interfaces=${ifaces// /,}/" "$conf"
+    systemctl try-restart avahi-daemon.service || log "Nie udało się zrestartować avahi-daemon"
+  fi
+  if [ -d /etc/samba ] &&
+    _replace_file /etc/samba/bpp-interfaces.conf "$(printf 'interfaces = lo %s\nbind interfaces only = yes' "$ifaces")"; then
+    systemctl try-restart smbd.service || log "Nie udało się zrestartować smbd"
+  fi
+  # wsdd2 (WS-Discovery; its uuid comes from /etc/machine-id - per copy): it skips docker* and veth* by
+  # itself but not the br-* bridges of compose networks, and takes one interface only - the first LAN one.
+  # -b: no URLs - wsdd2 splits the values at ':' and refuses to start.
+  if [ -d /etc/systemd/system/wsdd2.service.d ]; then
+    params="-i ${ifaces%% *} -b vendor:IPLweb,model:BPP"
+    if _replace_file "$BPP_VAR/wsdd2.env" "$(printf '# written by /opt/bpp/bin/bpp-boot\nWSDD2_ARGS=%s' "$params")"; then
+      systemctl try-restart wsdd2.service || log "Nie udało się zrestartować wsdd2"
+    fi
+  fi
 }
 
 first_boot_system() {
@@ -132,14 +202,27 @@ run_ctl() {
   return "$rc"
 }
 
+# finish <rc> - the final state on the console screen.
+finish() {
+  if [ "$1" -eq 0 ]; then
+    issue ok "BPP działa"
+  else
+    issue error "BŁĄD uruchamiania BPP" "Zaloguj się i wpisz: ${URL}sudo bpp-ctl diag | less$RST"
+  fi
+}
+
 main() {
   local hosts rc=0
+  exec 9>"$LOCK"
+  flock 9
   issue busy "uruchamianie systemu..."
   grow_root || log "Nie udało się sprawdzić rozmiaru partycji głównej"
   wait_for_address
+  configure_lan_services || log "Nie udało się skonfigurować usług sieci lokalnej"
+  share_setup || log "Nie udało się przygotować udziału z kopiami zapasowymi"
+  addresses || log "Avahi nie ustaliło nazwy .local - BPP bez niej (doda ją bpp-refresh)"
   hosts="$(host_list)"
   log "Hosty: $hosts"
-  ADDR="$(cut -d, -f2 <<<"$hosts,")"
   if [ ! -f "$BPP_HOME/state/.env" ]; then
     issue busy "pierwszy start - przygotowanie maszyny"
     first_boot_system
@@ -147,12 +230,48 @@ main() {
   else
     run_ctl start --hosts "$hosts" || rc=$?
   fi
-  if [ "$rc" -eq 0 ]; then
-    issue ok "BPP działa"
-  else
-    issue error "BŁĄD uruchamiania BPP" "Zaloguj się i wpisz: ${URL}sudo bpp-ctl diag | less$RST"
-  fi
+  finish "$rc"
   return "$rc"
 }
 
-main "$@"
+# refresh - (bpp-refresh.timer) restarts BPP with the new host list when it changed since the last start.
+# Does nothing while bpp.service is starting (it holds the lock and is not "active" yet), before the first
+# start, without an IPv4 address (a DHCP renewal in progress) and while Avahi is probing a name.
+refresh() {
+  local hosts old rc=0
+  exec 9>"$LOCK"
+  flock -n 9 || return 0
+  [ -f "$BPP_HOME/state/.env" ] || return 0
+  systemctl is-active --quiet bpp.service || return 0
+  configure_lan_services || log "Nie udało się skonfigurować usług sieci lokalnej"
+  addresses 5 || return 0
+  [ -n "$ADDR" ] || return 0
+  hosts="$(host_list)"
+  old="$(head -n 1 "$BPP_HOME/state/hosts" 2>/dev/null)" || old=""
+  [ "$hosts" != "$old" ] || return 0
+  log "Zmiana listy hostów: $old -> $hosts"
+  issue busy "Zmiana adresu maszyny - odświeżanie certyfikatu"
+  run_ctl start --hosts "$hosts" || rc=$?
+  finish "$rc"
+  return "$rc"
+}
+
+# redraw - (bpp-ctl kopie-haslo --nowe) the console screen again, e.g. with a new share password.
+redraw() {
+  addresses 0 || true
+  case "$(systemctl is-active bpp.service || true)" in
+    active) finish 0 ;;
+    failed) finish 1 ;;
+    *) ;; # still starting: the next progress message redraws the screen anyway
+  esac
+}
+
+case "${1:-}" in
+  "") main ;;
+  refresh) refresh ;;
+  redraw) redraw ;;
+  *)
+    echo "Użycie: $0 [refresh|redraw]" >&2
+    exit 2
+    ;;
+esac

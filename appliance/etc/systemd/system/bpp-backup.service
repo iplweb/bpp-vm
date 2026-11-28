@@ -1,0 +1,12 @@
+[Unit]
+Description=BPP - kopia zapasowa (baza danych i pliki) do /srv/bpp-kopie
+Documentation=https://github.com/iplweb/bpp-vm
+ConditionPathExists=/opt/bpp/state/.env
+# at boot (Persistent=true catching up a missed run) wait until BPP has started
+After=bpp.service docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bpp/bin/bpp-ctl backup
+Nice=10
+IOSchedulingClass=idle
