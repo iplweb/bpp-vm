@@ -249,6 +249,10 @@ uruchomi się wtedy ponownie).
 Linux x64 z KVM (`/dev/kvm`), `qemu-system-x86_64`, `qemu-img`,
 `genisoimage` (lub `xorriso`), `jq`, `curl`.
 
+**Nie buduj przy działającej maszynie VirtualBoxa** na tym samym komputerze:
+VirtualBox i KVM naraz powodują losowe błędy jądra w maszynie budującej
+(„stack guard page”, „double fault”) i budowa się przerywa.
+
 ```bash
 build/build-image.sh 202611.1409 0.1.0   # -> dist/bpp-vm-0.1.0.qcow2 (obraz główny)
 build/make-ova.sh 0.1.0                  # -> dist/bpp-vm-0.1.0.ova
