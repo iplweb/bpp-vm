@@ -9,7 +9,7 @@ served on port 80, `bpp-ctl demo`, the hint in `nginx/starting.html` (VM console
 app. Also VM-only: `.local` (mDNS) names in the host list (`lib/hosts.sh`, `lib/cert.sh` - the CA's name
 constraints permit `.local`), `lib/lan.sh` (LAN interfaces, Avahi name, Samba share password),
 `bin/bpp-ssdp` (UPnP announcement), `bin/bpp-licencje` (included software and licences, made at build
-time, served at /licencje/) with the footer link nginx adds to BPP's pages (`sub_filter` - this distribution
+time, served at /licencje-vm/) with the footer link nginx adds to BPP's pages (`sub_filter` - this distribution
 only, BPP itself must stay unchanged), and the `bpp-ctl` commands `backup`, `restore`, `kopie-haslo`,
 `ogloszenia` (`backup`/`restore` would suit bpp-wsl too). When fixing something in the shared parts (`bpp-ctl`, `lib/`, `docker-compose.yml`, `nginx/`,
 `dbserver/`), check whether bpp-wsl needs the same fix.

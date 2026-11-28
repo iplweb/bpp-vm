@@ -8,7 +8,7 @@ Collects, for everything the image ships:
   - every container image: its Debian packages and their copyright files, BPP's own LICENSE and
     THIRD_PARTY_LICENSES.txt (/app) or, when an image has no such file, the licence files of the Python
     distributions in /app/.venv.
-Output (default /opt/bpp/share/licencje): index.html (served by nginx at /licencje/), LICENCJE.txt (the same
+Output (default /opt/bpp/share/licencje): index.html (served by nginx at /licencje-vm/), LICENCJE.txt (the same
 as plain text, for the console) and pliki/<sha256>.txt - every licence text once, deduplicated.
 """
 
@@ -361,7 +361,7 @@ def text_rows(rows, indent="  "):
 def write_text(path, version, tag, host_rows, extra_rows, imgs):
     t = ["DOŁĄCZONE OPROGRAMOWANIE I LICENCJE - maszyna wirtualna BPP %s (obrazy BPP %s)" % (version, tag),
          "Wygenerowano %s. Każdy wiersz: składnik, wersja, [licencja], plik z pełnym tekstem licencji" % date.today().isoformat(),
-         "(ścieżki względem /opt/bpp/share/licencje/; w przeglądarce: http://<adres maszyny>/licencje/).",
+         "(ścieżki względem /opt/bpp/share/licencje/; w przeglądarce: http://<adres maszyny>/licencje-vm/).",
          "Kod źródłowy pakietów Debiana: https://sources.debian.org/, https://snapshot.debian.org/",
          "", "== Składniki spoza pakietów =="]
     t += text_rows(extra_rows)

@@ -212,7 +212,7 @@ rm -rf /tmp/* /var/tmp/* /root/.bash_history
 
 # After the cleanup, so the list matches the packages that stay in the image. Docker is needed only to read
 # the images (bpp-licencje creates containers without starting them and removes them).
-step "Dołączone oprogramowanie i licencje (/opt/bpp/share/licencje, http://<adres>/licencje/)"
+step "Dołączone oprogramowanie i licencje (/opt/bpp/share/licencje, http://<adres>/licencje-vm/)"
 install -m 0644 "$SRC/LICENSE" /opt/bpp/LICENSE
 systemctl start docker
 /opt/bpp/bin/bpp-licencje /opt/bpp/share/licencje

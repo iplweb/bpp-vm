@@ -91,9 +91,9 @@ issue() {
     fi
     echo
     echo "  Logowanie do konsoli: użytkownik ${URL}bpp$RST, hasło ${URL}bpp$RST (system każe je zmienić)."
-    # 79 columns with the longest host (a full IPv4 address)
-    if [ -n "$host" ]; then lic="${LINK}http://$host/licencje/$RST"; else lic="${LINK}/opt/bpp/share/licencje/$RST"; fi
-    echo "  Więcej: github.com/iplweb/bpp-vm   Licencje: $lic"
+    # at most 76 columns, also with the longest host (a full IPv4 address)
+    if [ -n "$host" ]; then lic="${LINK}http://$host/licencje-vm/$RST"; else lic="${LINK}/opt/bpp/share/licencje/$RST"; fi
+    echo "  github.com/iplweb/bpp-vm  ${DIM}·$RST  licencje: $lic"
     echo
   } >"$tmp"
   chmod 0644 "$tmp"
