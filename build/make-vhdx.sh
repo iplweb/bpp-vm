@@ -2,7 +2,9 @@
 # Hyper-V disk: build/make-vhdx.sh <version>
 # In:  dist/bpp-vm-<version>.qcow2 (build-image.sh)
 # Out: dist/bpp-vm-<version>-hyperv.zip with bpp-vm-<version>.vhdx (dynamic) - Hyper-V has no appliance
-#      format to import, the user creates a VM around this disk (README: "Hyper-V").
+#      format to import, the user creates a VM around this disk.
+# OPTIONAL, NOT RELEASED: only the OVA is published; on Windows users get bpp-wsl instead. The Hyper-V steps
+# (Generation 2, 4 GB static memory, the Secure Boot template below) were in the README up to commit 1693008.
 # Works as Generation 1 (BIOS) and Generation 2 (UEFI; Secure Boot with the "Microsoft UEFI Certificate
 # Authority" template - Debian boots through the shim signed by it).
 set -euo pipefail

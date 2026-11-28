@@ -10,8 +10,8 @@ kilku minutach otwierasz BPP w przeglądarce. W środku: Debian 13, Docker
 i komplet usług BPP (aplikacja, PostgreSQL, Redis, zadania w tle, nginx).
 Obrazy BPP są już w maszynie, więc pierwszy start nie pobiera nic z internetu.
 
-Więcej o BPP: **[bpp.iplweb.pl](https://bpp.iplweb.pl/)** · na Windowsie bez
-wirtualizacji: [bpp-wsl](https://github.com/iplweb/bpp-wsl)
+Więcej o BPP: **[bpp.iplweb.pl](https://bpp.iplweb.pl/)** · na Windowsie:
+[bpp-wsl](https://github.com/iplweb/bpp-wsl)
 
 ## ⚠️ To jest instalacja do TESTÓW, nie do pracy produkcyjnej
 
@@ -32,13 +32,18 @@ Pliki są w [Releases](https://github.com/iplweb/bpp-vm/releases):
 | Plik | Dla |
 |---|---|
 | `bpp-vm-<wersja>.ova` | **VirtualBox**, **VMware** Workstation/Player/ESXi, **Proxmox** (import OVA) |
-| `bpp-vm-<wersja>-hyperv.zip` | **Hyper-V** (Windows 10/11 Pro, Windows Server) — dysk `.vhdx` |
 
-Kolejny format (`.qcow2` dla KVM/libvirt/UTM) — wkrótce.
+**Windows:** zamiast maszyny wirtualnej użyj
+[bpp-wsl](https://github.com/iplweb/bpp-wsl) — instalator BPP dla Windowsa,
+działa też na Windows Home (bez Hyper-V).
+
+**Mac z procesorem Apple M (M1, M2, …) nie jest obsługiwany** — obraz jest
+dla procesorów x64.
 
 ## Wymagania
 
-- komputer x64 z włączoną wirtualizacją sprzętową (VT-x / AMD-V),
+- komputer x64 z włączoną wirtualizacją sprzętową (VT-x / AMD-V) — nie Mac
+  z procesorem Apple M,
 - dla maszyny: **4 GB RAM** i **2 rdzenie** (tyle jest ustawione w OVA), do
   ~15 GB miejsca na dysku (dysk maszyny rośnie do 40 GB w miarę zapisu),
 - sieć lokalna z DHCP — maszyna dostaje własny adres (sieć „mostkowa”).
@@ -80,38 +85,36 @@ tylko na tym komputerze.
 - **Proxmox VE:** wgraj `.ova` do magazynu z typem zawartości *Import*,
   potem *Import* w interfejsie (albo `qm importovf`).
 
-## Hyper-V
+## KVM / libvirt
 
-Rozpakuj `bpp-vm-<wersja>-hyperv.zip` (np. do `C:\Hyper-V\BPP\`) i utwórz
-maszynę wokół dysku — w PowerShellu jako administrator:
+Osobnego pliku nie ma — plik `.ova` to zwykłe archiwum tar z dyskiem `.vmdk`
+w środku. Wypakuj dysk i przekonwertuj go do qcow2:
 
-```powershell
-$vhdx = "C:\Hyper-V\BPP\bpp-vm-<wersja>.vhdx"
-New-VM -Name BPP -Generation 2 -MemoryStartupBytes 4GB -VHDPath $vhdx -SwitchName "Default Switch"
-Set-VMProcessor BPP -Count 2
-Set-VMMemory BPP -DynamicMemoryEnabled $false
-Set-VMFirmware BPP -SecureBootTemplate MicrosoftUEFICertificateAuthority
-Start-VM BPP
+```bash
+tar xf bpp-vm-<wersja>.ova bpp-vm-disk1.vmdk
+qemu-img convert -O qcow2 bpp-vm-disk1.vmdk bpp.qcow2
 ```
 
-Albo w Menedżerze funkcji Hyper-V: **Nowa → Maszyna wirtualna**, generacja 2,
-4096 MB pamięci, sieć *Default Switch*, **Użyj istniejącego wirtualnego dysku
-twardego**; potem w **Ustawienia → Zabezpieczenia** szablon *Microsoft UEFI
-Certificate Authority* (z domyślnym szablonem *Microsoft Windows* Linux się
-nie uruchomi). Adres BPP pokaże konsola maszyny. *Default Switch* daje adres
-widoczny z tego komputera; żeby BPP widziały inne komputery w sieci, podłącz
-maszynę do przełącznika zewnętrznego.
+Potem utwórz maszynę wokół `bpp.qcow2` (4 GB RAM, 2 rdzenie, BIOS lub UEFI,
+sieć mostkowa), np. `virt-install --import --disk bpp.qcow2 --osinfo debian13
+--memory 4096 --vcpus 2 …`.
 
 ## Dane demo
 
-Po zalogowaniu na konsoli (użytkownik `bpp`, hasło `bpp` — system każe je
-zmienić):
+Fikcyjna uczelnia do testów: ok. 200 autorów i 1500 publikacji, do wyboru
+motyw `realistyczny`, `lem` albo `wiedzmin`. Generowanie trwa kilka minut.
+
+**W kreatorze konfiguracji BPP** (`https://<adres>/setup`): zaraz po
+utworzeniu konta administratora kreator proponuje utworzenie danych demo —
+wybierz motyw i potwierdź. (Ten krok jest w kreatorze od kolejnego wydania
+BPP.)
+
+**Z konsoli maszyny** — po zalogowaniu (użytkownik `bpp`, hasło `bpp` — system
+każe je zmienić):
 
 ```
 sudo bpp-ctl demo lem          # realistyczny | lem | wiedzmin
 ```
-
-Ok. 200 autorów i 1500 publikacji fikcyjnej uczelni. Generowanie trwa kilka minut.
 
 ## Obsługa
 
@@ -151,15 +154,19 @@ Linux x64 z KVM (`/dev/kvm`), `qemu-system-x86_64`, `qemu-img`,
 ```bash
 build/build-image.sh 202611.1409 0.1.0   # -> dist/bpp-vm-0.1.0.qcow2 (obraz główny)
 build/make-ova.sh 0.1.0                  # -> dist/bpp-vm-0.1.0.ova
-build/make-vhdx.sh 0.1.0                 # -> dist/bpp-vm-0.1.0-hyperv.zip
 ```
+
+Wydawany jest **tylko plik OVA** (do Releases trafia `bpp-vm-<wersja>.ova`).
+`build/make-vhdx.sh 0.1.0` (dysk Hyper-V, `dist/bpp-vm-0.1.0-hyperv.zip`)
+zostaje w repozytorium jako opcja, ale nie jest wydawany — na Windowsie
+polecamy [bpp-wsl](https://github.com/iplweb/bpp-wsl).
 
 `build-image.sh` uruchamia obraz Debiana raz w QEMU bez ekranu: cloud-init
 znajduje płytę CIDATA z plikami `appliance/` i `build/provision.sh`, który
 instaluje Dockera, pobiera obrazy BPP, sprząta wszystko, co specyficzne dla
 maszyny, i wyłącza VM. Logi: `dist/work/provision.log` (provisioning)
 i `dist/work/console.log` (konsola systemu).
-Pozostałe formaty powstają z obrazu głównego przez `qemu-img convert`.
+OVA powstaje z obrazu głównego przez `qemu-img convert`.
 
 Tag obrazów BPP (`RRRRMM.NNNN`, nie `latest`):
 

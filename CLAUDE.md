@@ -5,7 +5,7 @@ Polish; code comments, commit messages and this file are English.
 
 The stack in `appliance/opt/bpp` is derived from `iplweb/bpp-wsl` (`distro/rootfs/opt/bpp`). Differences:
 ports 443/8443/80 instead of 8443 only, CSRF origins for both ports (`lib/hosts.sh`), the CA certificate
-served on port 80, `bpp-ctl demo`, and `bin/bpp-boot` (run by `bpp.service`) instead of the Windows tray
+served on port 80, `bpp-ctl demo`, the hint in `nginx/starting.html` (VM console instead of the tray icon), and `bin/bpp-boot` (run by `bpp.service`) instead of the Windows tray
 app. When fixing something in the shared parts (`bpp-ctl`, `lib/`, `docker-compose.yml`, `nginx/`,
 `dbserver/`), check whether bpp-wsl needs the same fix.
 
