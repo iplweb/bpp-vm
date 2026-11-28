@@ -204,6 +204,11 @@ własnej licencji. Pełny spis z tekstami licencji powstaje przy budowie obrazu
 - w maszynie: `/opt/bpp/share/licencje/` (`LICENCJE.txt` do czytania
   w konsoli: `less /opt/bpp/share/licencje/LICENCJE.txt`).
 
+**Kod źródłowy** składników GPL/LGPL: przy każdym pakiecie jest link do
+źródeł dokładnie tej wersji (snapshot.debian.org, repozytoria producentów),
+a strona zawiera pisemną ofertę przesłania źródeł na prośbę przez 3 lata
+(IPLweb Michał Pasternak, Dominów 115M-2, 20-388 Lublin).
+
 Stopkę z linkiem dokłada nginx tej maszyny — samo BPP nie jest zmienione,
 inne instalacje BPP jej nie mają.
 

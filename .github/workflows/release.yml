@@ -127,6 +127,9 @@ jobs:
           w sieci lokalnej maszyna jest też pod https://bpp.local. Dalej prowadzi kreator konfiguracji BPP
           (konto administratora, opcjonalnie dane demo).
 
+          Dołączone oprogramowanie, licencje i kod źródłowy: w maszynie pod \`http://<adres>/licencje-vm/\`
+          (też link na ekranie konsoli i w stopce BPP).
+
           Instrukcja: [README](https://github.com/$GITHUB_REPOSITORY#readme) ·
           [Polityka prywatności / Privacy policy](https://github.com/$GITHUB_REPOSITORY/blob/main/PRIVACY.md)
 

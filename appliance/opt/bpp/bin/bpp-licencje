@@ -23,12 +23,29 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.parse
 from datetime import date
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "/opt/bpp/share/licencje"
 BPP_HOME = "/opt/bpp"
 GA_DOC = "/usr/share/doc/virtualbox-guest-additions"
 MAX_TEXT = 4 * 1024 * 1024  # a single licence file larger than this is not a licence
+# Who sends the source code on request (the written offer for GPL/LGPL components, see SOURCE_OFFER)
+OFFER_ADDRESS = "IPLweb Michał Pasternak, Dominów 115M-2, 20-388 Lublin (https://iplweb.pl/)"
+SOURCE_OFFER = [
+    "Kod źródłowy składników na licencjach GPL, LGPL i podobnych, w dokładnie tych wersjach, które są w tej "
+    "maszynie (kolumna „Źródła” w spisie):",
+    "- pakiety Debiana (system maszyny i kontenerów): snapshot.debian.org i sources.debian.org; pakiety spoza "
+    "Debiana (Docker, nginx, PostgreSQL): repozytoria ich producentów,",
+    "- VirtualBox Guest Additions: https://download.virtualbox.org/virtualbox/<wersja>/ (VirtualBox-<wersja>.tar.bz2),",
+    "- Python: https://www.python.org/downloads/source/, Redis: https://github.com/redis/redis (tag = wersja),",
+    "- biblioteki użyte przez BPP: PyPI i npm (wersje w THIRD_PARTY_LICENSES.txt), BPP: https://github.com/iplweb/bpp, "
+    "ta maszyna: https://github.com/iplweb/bpp-vm.",
+    "Pisemna oferta: przez co najmniej 3 lata od ostatniego udostępnienia tej wersji obrazu przekażemy każdemu, kto "
+    "o to poprosi, kompletny kod źródłowy odpowiadający składnikom na licencjach GPL/LGPL tej wersji, za opłatą nie "
+    "wyższą niż koszt wykonania i przesłania kopii. Prośbę (z numerem wersji maszyny) prosimy kierować do: "
+    + OFFER_ADDRESS + ".",
+]
 
 
 class Store:
@@ -81,8 +98,25 @@ def dep5_licenses(text):
     return names
 
 
-def row(name, version, licenses, link, homepage=""):
-    return {"name": name, "version": version, "licenses": licenses, "link": link, "homepage": homepage}
+def row(name, version, licenses, link, homepage="", source=""):
+    return {"name": name, "version": version, "licenses": licenses, "link": link, "homepage": homepage,
+            "source": source}
+
+
+NOT_DEBIAN = re.compile(r"pgdg|~debian|~trixie|~bookworm|~bullseye|~buster")
+
+
+def source_url(p):
+    """Where the source of an installed .deb is: snapshot.debian.org for Debian's own packages, the vendor's
+    pool or home page for packages from other apt repositories (Docker, nginx.org, PostgreSQL's PGDG)."""
+    m = re.match(r"^(\S+)(?:\s+\((\S+)\))?$", p.get("Source", "").strip())
+    src = m.group(1) if m else p["Package"]
+    version = (m.group(2) if m and m.group(2) else None) or p.get("Version", "")
+    if "pgdg" in version:
+        return "https://apt.postgresql.org/pub/repos/apt/pool/main/%s/%s/" % (src[0], src)
+    if NOT_DEBIAN.search(version):
+        return p.get("Homepage", "")
+    return "https://snapshot.debian.org/package/%s/%s/" % (src, urllib.parse.quote(version, safe=""))
 
 
 def host_packages(store):
@@ -94,7 +128,7 @@ def host_packages(store):
         if os.path.isfile(path):
             text = read(path)
             link, lic = store.add(text), dep5_licenses(text)
-        rows.append(row(name, p.get("Version", ""), lic, link, p.get("Homepage", "")))
+        rows.append(row(name, p.get("Version", ""), lic, link, p.get("Homepage", ""), source_url(p)))
     return rows
 
 
@@ -104,11 +138,12 @@ def extras(store):
         version = read(GA_DOC + "/VERSION").strip() if os.path.isfile(GA_DOC + "/VERSION") else ""
         rows.append(row("VirtualBox Guest Additions (VBoxService, VBoxControl, mount.vboxsf)", version,
                         ["GPL-3.0-only"], store.add(read(GA_DOC + "/LICENSE")),
-                        "https://www.virtualbox.org/"))
+                        "https://www.virtualbox.org/", "https://download.virtualbox.org/virtualbox/%s/" % version))
     if os.path.isfile(BPP_HOME + "/LICENSE"):
         version = read(BPP_HOME + "/version").strip() if os.path.isfile(BPP_HOME + "/version") else ""
         rows.append(row("bpp-vm (skrypty i konfiguracja maszyny, /opt/bpp)", version, ["MIT"],
-                        store.add(read(BPP_HOME + "/LICENSE")), "https://github.com/iplweb/bpp-vm"))
+                        store.add(read(BPP_HOME + "/LICENSE")), "https://github.com/iplweb/bpp-vm",
+                        "https://github.com/iplweb/bpp-vm"))
     return rows
 
 
@@ -163,7 +198,7 @@ def image_packages(store, cid):
         link, lic = "", []
         if data is not None:
             link, lic = store.add(data), dep5_licenses(data.decode(errors="replace"))
-        rows.append(row(name, p.get("Version", ""), lic, link, p.get("Homepage", "")))
+        rows.append(row(name, p.get("Version", ""), lic, link, p.get("Homepage", ""), source_url(p)))
     return rows
 
 
@@ -239,14 +274,15 @@ def built_from_source(store, image, cid):
         if lic is None:
             raise RuntimeError("%s: PYTHON_VERSION=%s, ale brak LICENSE.txt Pythona" % (image, py))
         rows.append(row("Python (interpreter, /usr/local)", py, ["PSF-2.0"],
-                        store.add(next(iter(tar_files(lic).values()))), "https://www.python.org/"))
+                        store.add(next(iter(tar_files(lic).values()))), "https://www.python.org/",
+                        "https://www.python.org/ftp/python/%s/" % py))
     repo, _, tag = image.rpartition(":")
     if repo in ("redis", "docker.io/library/redis"):
         # the image carries no licence file; the text of exactly this version from the project
         text = subprocess.run(["curl", "-fsSL", "https://raw.githubusercontent.com/redis/redis/%s/LICENSE.txt" % tag],
                               check=True, capture_output=True).stdout
         rows.append(row("Redis (serwer, /usr/local/bin)", tag, ["AGPL-3.0-only OR RSALv2 OR SSPLv1"],
-                        store.add(text), "https://redis.io/"))
+                        store.add(text), "https://redis.io/", "https://github.com/redis/redis/tree/%s" % tag))
     return rows
 
 
@@ -294,14 +330,16 @@ def h(s):
 
 
 def table(rows):
-    out = ['<div class="wrap"><table><tr><th>Składnik</th><th>Wersja</th><th>Licencja</th><th>Tekst licencji</th></tr>']
+    out = ['<div class="wrap"><table><tr><th>Składnik</th><th>Wersja</th><th>Licencja</th><th>Tekst licencji</th><th>Źródła</th></tr>']
     for r in rows:
         name = h(r["name"])
         if r["homepage"].startswith(("http://", "https://")):
             name = '<a href="%s" rel="noopener">%s</a>' % (h(r["homepage"]), name)
         link = '<a href="%s">tekst</a>' % h(r["link"]) if r["link"] else '<span class="muted">brak pliku</span>'
-        out.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td></tr>"
-                   % (name, h(r["version"]), h(", ".join(r["licenses"])) or '<span class="muted">zob. tekst</span>', link))
+        src = '<a href="%s" rel="noopener">źródła</a>' % h(r["source"]) if r["source"] else ""
+        out.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                   % (name, h(r["version"]), h(", ".join(r["licenses"])) or '<span class="muted">zob. tekst</span>',
+                      link, src))
     out.append("</table></div>")
     return "\n".join(out)
 
@@ -321,6 +359,9 @@ def write_html(path, version, tag, host_rows, extra_rows, imgs):
              '<a href="https://github.com/iplweb/bpp-vm">github.com/iplweb/bpp-vm</a>. '
              'Ten sam spis jako tekst: <a href="LICENCJE.txt">LICENCJE.txt</a> '
              "(w maszynie: <code>/opt/bpp/share/licencje/</code>).</p>")
+    p.append('<h2 id="zrodla">Kod źródłowy</h2><p>%s</p><ul>%s</ul><p>%s</p>'
+             % (h(SOURCE_OFFER[0]), "".join("<li>%s</li>" % h(x[2:]) for x in SOURCE_OFFER[1:-1]),
+                h(SOURCE_OFFER[-1])))
     p.append("<h2>Składniki spoza pakietów</h2>" + table(extra_rows))
     p.append("<h2>Kontenery (Docker)</h2>")
     for img in imgs:
@@ -353,8 +394,9 @@ def write_html(path, version, tag, host_rows, extra_rows, imgs):
 def text_rows(rows, indent="  "):
     lines = []
     for r in rows:
-        lines.append("%s%s %s  [%s]  %s" % (indent, r["name"], r["version"], ", ".join(r["licenses"]) or "-",
-                                             r["link"] or "(brak pliku licencji)"))
+        lines.append("%s%s %s  [%s]  %s%s" % (indent, r["name"], r["version"], ", ".join(r["licenses"]) or "-",
+                                               r["link"] or "(brak pliku licencji)",
+                                               "  źródła: " + r["source"] if r["source"] else ""))
     return lines
 
 
@@ -362,8 +404,7 @@ def write_text(path, version, tag, host_rows, extra_rows, imgs):
     t = ["DOŁĄCZONE OPROGRAMOWANIE I LICENCJE - maszyna wirtualna BPP %s (obrazy BPP %s)" % (version, tag),
          "Wygenerowano %s. Każdy wiersz: składnik, wersja, [licencja], plik z pełnym tekstem licencji" % date.today().isoformat(),
          "(ścieżki względem /opt/bpp/share/licencje/; w przeglądarce: http://<adres maszyny>/licencje-vm/).",
-         "Kod źródłowy pakietów Debiana: https://sources.debian.org/, https://snapshot.debian.org/",
-         "", "== Składniki spoza pakietów =="]
+         "", "== Kod źródłowy =="] + SOURCE_OFFER + ["", "== Składniki spoza pakietów =="]
     t += text_rows(extra_rows)
     for img in imgs:
         t += ["", "== Kontener %s ==" % img["image"]]
