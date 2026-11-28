@@ -42,7 +42,7 @@ curl -fsSL "$vbox_base/$vbox_ver/$ga_iso" -o "$ga_tmp/$ga_iso"
 mkdir "$ga_tmp/iso" "$ga_tmp/run" "$ga_tmp/files"
 mount -o loop,ro "$ga_tmp/$ga_iso" "$ga_tmp/iso"
 # --nox11: makeself would otherwise try to open a terminal window
-sh "$ga_tmp/iso/VBoxLinuxAdditions.run" --nox11 --noexec --target "$ga_tmp/run" >/dev/null
+sh "$ga_tmp/iso/VBoxLinuxAdditions.run" --nox11 --noexec --target "$ga_tmp/run" >/dev/null 2>&1
 umount "$ga_tmp/iso"
 tar -xjf "$ga_tmp/run/VBoxGuestAdditions-amd64.tar.bz2" -C "$ga_tmp/files" sbin/VBoxService bin/VBoxControl other/mount.vboxsf LICENSE
 install -m 0755 "$ga_tmp/files/sbin/VBoxService" /usr/sbin/VBoxService

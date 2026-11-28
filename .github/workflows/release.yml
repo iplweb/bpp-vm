@@ -118,7 +118,7 @@ jobs:
           # (e.g. 0.2.0-rc1) is a pre-release.
           PRE=""
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then PRE="--prerelease"; fi
-          ga="$(awk '/^BPP-GUEST-ADDITIONS / { print $2 }' dist/work/provision.log)"
+          ga="$(grep -oE 'BPP-GUEST-ADDITIONS [0-9.]+' dist/work/provision.log | awk '{ print $2 }')"
           notes="$(cat <<NOTES
           Maszyna wirtualna BPP $VERSION (obrazy BPP \`$IMAGE_TAG\`, VirtualBox Guest Additions $ga) - do testów.
 
