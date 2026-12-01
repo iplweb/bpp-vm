@@ -189,8 +189,12 @@ wybierz motyw i potwierdź; postęp widać na ekranie.
 każe je zmienić):
 
 ```
-sudo bpp-ctl demo lem          # realistyczny | lem | wiedzmin
+sudo bpp-ctl demo trylogia
 ```
+
+Motywy: `realistyczny`, `mitologia`, `trylogia`, `lalka`, `pan-tadeusz`,
+`andersen`, `dostojewski`, `guliwer`, `verne`, `fredro`, `legendy`, `alicja`
+i `miks` (wszystkie fabularne naraz).
 
 ## Dołączone oprogramowanie i licencje
 

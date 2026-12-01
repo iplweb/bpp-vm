@@ -91,6 +91,14 @@ wait_services() {
   done
 }
 
+# Motywy danych demo w BPP (create_demo_data --motyw). Lista musi odpowiadac BPP z obrazu.
+DEMO_THEMES="realistyczny mitologia trylogia lalka pan-tadeusz andersen dostojewski guliwer verne fredro legendy alicja miks"
+
+# is_demo_theme <motyw> -> 0, gdy BPP ma taki motyw.
+is_demo_theme() {
+  [[ "$1" =~ ^[a-z-]+$ && " $DEMO_THEMES " == *" $1 "* ]]
+}
+
 # demo_data <motyw> - (tylko init) generuje dane demo generatorem BPP: slownik dyscyplin, create_demo_data,
 # denorm_flush (opisy bibliograficzne). Raz: znacznik state/demo chroni przed powtorka przy ponowionym init
 # (druga runda dopisalaby drugi komplet). Miekko: blad nie psuje instalacji - BPP dziala, tylko bez danych demo.
@@ -168,10 +176,8 @@ parse_hosts() {
         # tylko init: dane demo generuje sie raz, przy pierwszym starcie
         [ "${PARSE_ALLOW_DEMO:-0}" = 1 ] || fail "Nieznany argument: $1"
         [ "$#" -ge 2 ] || fail "Brak wartości dla --demo"
-        case "$2" in
-          realistyczny | lem | wiedzmin) DEMO_THEME="$2" ;;
-          *) fail "Nieznany motyw danych demo: $2" ;;
-        esac
+        is_demo_theme "$2" || fail "Nieznany motyw danych demo: $2. Dostępne: $DEMO_THEMES"
+        DEMO_THEME="$2"
         shift 2
         ;;
       --hosts)
@@ -263,14 +269,11 @@ cmd_init() {
   cmd_start --hosts "$HOSTS"
 }
 
-# demo <motyw> - dane demo po instalacji (realistyczny | lem | wiedzmin); BPP musi dzialac. Raz: drugi
+# demo <motyw> - dane demo po instalacji (motywy: DEMO_THEMES); BPP musi dzialac. Raz: drugi
 # komplet nie jest dopisywany (znacznik state/demo).
 cmd_demo() {
-  [ "$#" -eq 1 ] || fail "Użycie: bpp-ctl demo realistyczny|lem|wiedzmin"
-  case "$1" in
-    realistyczny | lem | wiedzmin) ;;
-    *) fail "Nieznany motyw danych demo: $1" ;;
-  esac
+  [ "$#" -eq 1 ] || fail "Użycie: bpp-ctl demo <motyw>. Dostępne: $DEMO_THEMES"
+  is_demo_theme "$1" || fail "Nieznany motyw danych demo: $1. Dostępne: $DEMO_THEMES"
   wait_docker
   [ "$(appserver_health)" = healthy ] || fail "BPP nie działa (appserver nie jest healthy) - uruchom najpierw: bpp-ctl start"
   demo_data "$1"

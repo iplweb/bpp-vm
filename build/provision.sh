@@ -181,7 +181,7 @@ cat >/etc/motd <<'MOTD'
   BPP - maszyna wirtualna do TESTÓW. Polecenia (jako root lub przez sudo):
     sudo bpp-ctl compose ps          stan usług
     sudo bpp-ctl compose logs -f appserver
-    sudo bpp-ctl demo lem            dane demo (realistyczny | lem | wiedzmin)
+    sudo bpp-ctl demo trylogia       dane demo (bez motywu: lista motywów)
     sudo bpp-ctl diag | less         raport diagnostyczny
     sudo bpp-ctl backup              kopia zapasowa teraz (codziennie o 02:30 sama)
     sudo bpp-ctl kopie-haslo         hasło do udziału \\bpp.local\kopie
