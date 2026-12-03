@@ -143,7 +143,7 @@ jobs:
           else
             gh release create "$tag" "dist/bpp-vm-$VERSION.ova" "dist/bpp-vm-$VERSION.ova.sha256" \
               --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" $PRE $DRAFT \
-              --title "BPP - maszyna wirtualna $VERSION" --notes "$notes"
+              --title "BPP - maszyna wirtualna $VERSION (BPP $IMAGE_TAG)" --notes "$notes"
           fi
 
       - name: Pliki tylko w 3 najnowszych wydaniach
